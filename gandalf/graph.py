@@ -274,6 +274,20 @@ class EdgePropertyStore:
         """
         return int(self._quals_idx[idx]), int(self._sources_idx[idx])
 
+    def pools_for(self, edge_idxes: np.ndarray) -> tuple:
+        """Everything an Edge is built from for *edge_idxes*, for
+        ``gandalf_native.build_edges``: each edge's qualifiers, sources and
+        (knowledge_level, agent_type) pool codes as int64 arrays, then the
+        three pools themselves (shared, never to be changed)."""
+        return (
+            np.asarray(self._quals_idx[edge_idxes], dtype=np.int64),
+            np.asarray(self._sources_idx[edge_idxes], dtype=np.int64),
+            np.asarray(self._kl_at_idx[edge_idxes], dtype=np.int64),
+            self._quals_pool,
+            self._sources_pool,
+            self._kl_at_pool,
+        )
+
     def pool_index_arrays(
         self, edge_idxes: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:

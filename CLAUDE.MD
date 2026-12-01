@@ -327,6 +327,14 @@ become single `bytes` entries of `message["results"]`, among the results the
 per-group loop still builds as dicts (inferred edges, edges without IDs,
 ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.  The
 rules:
+- **Optional compiled kernels** (`native/`, the `gandalf_native` Rust
+  extension): when installed, `_single_path_json` builds KG edges with
+  `build_edges` and writes the results with `write_results`; otherwise its
+  own Python does the same.  Any change to the edge dicts `_minimal_edge` /
+  `_full_edge` build, or to the results template, must be made in
+  `native/src/lib.rs` too -- `tests/test_native.py` compares the two byte for
+  byte (it is skipped where the module is not installed, so run it with the
+  module built: `cd native && maturin develop --release`).
 - **Read or change results through `gandalf.trapi.response_results(response)`**
   (response annotator plugins included), which decodes them in place.
 - **Output stays byte-identical to the dict path**, results and

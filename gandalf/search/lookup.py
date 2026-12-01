@@ -47,6 +47,11 @@ from gandalf.search.edge_matches import EdgeMatches
 from gandalf.search.query_edge import query_edge, query_subclass_edge
 from gandalf.search.reconstruct import reconstruct_paths
 
+try:  # Optional compiled kernels (native/); the Python below is the fallback
+    import gandalf_native as _native
+except ImportError:  # pragma: no cover - depends on the environment
+    _native = None
+
 
 def lookup(
     graph,
@@ -572,6 +577,11 @@ def _lookup_inner(
 #: tests turn it off, to compare against the general per-group loop.
 _SINGLE_PATH_FAST = True
 
+#: Use the ``gandalf_native`` kernels in ``_single_path_json`` when they are
+#: installed.  They build exactly what the Python does; a switch for tests
+#: and A/B runs.
+_NATIVE = _native is not None
+
 #: With ``results_as_json``, also write results built from several paths as
 #: JSON where they need none of the per-result loop's special cases (see
 #: ``_single_path_json``).  A switch for tests and A/B runs.
@@ -700,6 +710,64 @@ def _content_key_ids(graph, fwd_eidx: np.ndarray, lightweight: bool) -> np.ndarr
     return content
 
 
+def _native_edges(
+    graph,
+    u_edges: np.ndarray,
+    preds: np.ndarray,
+    stored_subj: np.ndarray,
+    stored_obj: np.ndarray,
+    idx_to_predicate,
+    node_id_cache: dict,
+    cache: dict,
+    lightweight: bool,
+    edge_detail_map: dict,
+    edge_urls_map: dict,
+) -> list:
+    """Each of *u_edges*'s KG Edge, built by ``gandalf_native.build_edges``
+    exactly as ``_minimal_edge`` / ``_full_edge`` would, through *cache*.
+
+    An edge with ``source_record_urls`` is left to ``_full_edge``.
+    """
+
+    def ints(values: np.ndarray) -> np.ndarray:
+        return np.ascontiguousarray(values, dtype=np.int64)
+
+    quals, sources, kl_at, quals_pool, sources_pool, kl_at_pool = (
+        graph.edge_properties.pools_for(u_edges)
+    )
+    edges: list = _native.build_edges(
+        ints(u_edges),
+        ints(preds),
+        ints(stored_subj),
+        ints(stored_obj),
+        quals,
+        sources,
+        kl_at,
+        idx_to_predicate,
+        node_id_cache,
+        quals_pool,
+        sources_pool,
+        kl_at_pool,
+        cache,
+        not lightweight,
+        edge_detail_map,
+        edge_urls_map,
+    )
+    for i in [i for i, edge in enumerate(edges) if edge is None]:
+        fwd_eidx = int(u_edges[i])
+        edge = cache[fwd_eidx] = _full_edge(
+            graph,
+            fwd_eidx,
+            idx_to_predicate[int(preds[i])],
+            node_id_cache[int(stored_subj[i])],
+            node_id_cache[int(stored_obj[i])],
+            edge_detail_map.get(fwd_eidx, {}),
+            edge_urls_map.get(fwd_eidx),
+        )
+        edges[i] = edge
+    return edges
+
+
 def _single_path_json(
     graph,
     layout: tuple[np.ndarray, np.ndarray, np.ndarray],
@@ -764,6 +832,12 @@ def _single_path_json(
     first = rows[starts]
     edge_cols = [col for col, _q, _s, _o in plain_edge_cols]
     k, m = len(node_cols), len(edge_cols)
+    # gandalf_native writes the JSON straight from the ID stores' memory
+    # maps, when there are both.
+    node_id_store = getattr(graph, "node_id_store", None)
+    native_writer = _NATIVE and store is not None and node_id_store is not None
+    slot_edges = np.zeros(0, dtype=np.int64)
+    slot_starts = np.zeros(1, dtype=np.int64)
 
     # The groups written here: every path's subclass matches are identities,
     # and a multi-path group only where its edges' dedup keys can be read.
@@ -874,11 +948,28 @@ def _single_path_json(
             edge_ids = store.decode(spans)
             del spans
         at = ent[e_first]
+        cache = minimal_edges if lightweight else edge_templates
+        if _NATIVE and hasattr(graph.edge_properties, "pools_for"):
+            edge_values = _native_edges(
+                graph,
+                u_edges,
+                preds[at],
+                stored_subj[at],
+                stored_obj[at],
+                idx_to_predicate,
+                node_id_cache,
+                cache,
+                lightweight,
+                edge_detail_map,
+                edge_urls_map,
+            )
+            python_edges: list = []
+        else:
+            python_edges = u_edges.tolist()
         first_preds = preds[at].tolist()
         first_subj = stored_subj[at].tolist()
         first_obj = stored_obj[at].tolist()
-        cache = minimal_edges if lightweight else edge_templates
-        for i, fwd_eidx in enumerate(u_edges.tolist()):
+        for i, fwd_eidx in enumerate(python_edges):
             edge = cache.get(fwd_eidx)
             if edge is None:
                 predicate = idx_to_predicate[first_preds[i]]
@@ -909,11 +1000,18 @@ def _single_path_json(
 
         # Each binding's IDs, as the JSON between its brackets.
         slot = np.searchsorted(fast_groups, ent_g) * m + ent_col[ent]
+        if native_writer:
+            # The kernel copies them from the store: each binding's edges.
+            slot_edges = u_edges[e_inv]
+            slot_starts = np.zeros(n * m + 1, dtype=np.int64)
+            np.cumsum(np.bincount(slot, minlength=n * m), out=slot_starts[1:])
         run_starts = np.flatnonzero(np.r_[True, slot[1:] != slot[:-1]])
         run_sizes = np.diff(np.r_[run_starts, len(slot)])
         flat_bytes = slot_bytes.reshape(-1)
         flat_lengths = slot_lengths.reshape(-1)
         single = run_sizes == 1
+        if native_writer:
+            run_starts = run_sizes = single = run_starts[:0]
         one = run_starts[single]
         flat_bytes[slot[one]] = enc_edges[e_inv[one]]
         flat_lengths[slot[one]] = len_edges[e_inv[one]]
@@ -938,7 +1036,8 @@ def _single_path_json(
         enc[:] = [orjson.dumps(i) for i in ids]
         return enc, np.fromiter(map(len, enc), dtype=np.int64, count=len(enc))
 
-    enc_nodes, len_nodes = encoded(node_ids)
+    if not native_writer:
+        enc_nodes, len_nodes = encoded(node_ids)
 
     # The template's literal pieces, around k node IDs then m edge bindings'
     # IDs; a NUL never appears in orjson output, so it marks the gaps.  Each
@@ -960,25 +1059,46 @@ def _single_path_json(
         )
     literals = (template + b"},").split(b"\x00")
 
-    lengths = np.full(n, sum(map(len, literals)), dtype=np.int64)
-    if k:
-        lengths += len_nodes[n_inv].reshape(n, k).sum(axis=1)
-    if m:
-        lengths += slot_lengths.sum(axis=1)
-    offsets = np.zeros(n + 1, dtype=np.int64)
-    np.cumsum(lengths, out=offsets[1:])
-
     # Entries end at every block boundary and wherever a loop-built result
     # comes in between; chunks end on block boundaries too.
     dict_groups = np.setdiff1d(np.arange(num_groups), fast_groups, assume_unique=True)
     cuts = np.searchsorted(fast_groups, dict_groups)
     step = max(block, 1)
     bounds = np.union1d(cuts, np.append(np.arange(0, n, step), n)).tolist()
-    chunk = max(_JSON_CHUNK // step, 1) * step
 
     entries: list[tuple[int, bytes]] = []
+    if native_writer:
+        assert node_id_store is not None and store is not None
+        written = _native.write_results(
+            literals,
+            np.frombuffer(node_id_store._blob, dtype=np.uint8),
+            np.ascontiguousarray(node_id_store.offsets, dtype=np.int64),
+            np.ascontiguousarray(node_matrix, dtype=np.int64),
+            np.frombuffer(store._blob, dtype=np.uint8),
+            np.ascontiguousarray(store.offsets, dtype=np.int64),
+            np.ascontiguousarray(slot_edges, dtype=np.int64),
+            slot_starts,
+            bounds,
+        )
+        ends = [b for a, b in zip(bounds, bounds[1:]) if b > a]
+        entries = list(zip(ends, written))
+        bounds = []  # nothing left for the Python writer below
+        n_python = 0
+    else:
+        n_python = n
+
+    lengths = np.full(n, sum(map(len, literals)), dtype=np.int64)
+    if n_python:
+        if k:
+            lengths += len_nodes[n_inv].reshape(n, k).sum(axis=1)
+        if m:
+            lengths += slot_lengths.sum(axis=1)
+    offsets = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    chunk = max(_JSON_CHUNK // step, 1) * step
+
     bi = 0
-    for c0 in range(0, n, chunk):
+    for c0 in range(0, n_python, chunk):
         c1 = min(c0 + chunk, n)
         pieces = np.empty((c1 - c0, len(literals) + k + m), dtype=object)
         for j, literal in enumerate(literals):
