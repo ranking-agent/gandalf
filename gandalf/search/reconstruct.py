@@ -28,7 +28,8 @@ DEBUG_PATHS_TSV = settings.debug_paths_tsv
 # predicates. This avoids expensive per-edge property lookups on large result sets.
 LARGE_RESULT_PATH_THRESHOLD = settings.large_result_threshold
 
-# Maximum number of intermediate paths allowed during join operations.
+# Maximum number of paths allowed at any point of reconstruction: the first
+# edge's matches, then each join's output.
 # A join that would build more raises QueryTooLarge before allocating them,
 # and the query is answered with no results rather than a truncated set.
 # Set to 0 to disable the limit.
@@ -131,6 +132,15 @@ def reconstruct_paths(
 
     if num_paths == 0:
         return None
+    # The first edge's matches are the first partial paths, and all of them
+    # when the query has one edge: counted like any join's output.
+    if MAX_PATH_LIMIT > 0 and num_paths > MAX_PATH_LIMIT:
+        raise QueryTooLarge(
+            f"Query too large: edge '{first_edge_id}' alone matches "
+            f"{num_paths:,} paths, over this server's limit of "
+            f"{MAX_PATH_LIMIT:,}. Narrow it with more specific ids, categories "
+            "or predicates."
+        )
 
     # Pre-allocate arrays for nodes, predicates, and via_inverse flags
     max_nodes = len(query_graph["nodes"])

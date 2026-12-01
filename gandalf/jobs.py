@@ -301,29 +301,37 @@ def _socket_timeout(client: redis.Redis | redis.asyncio.Redis) -> Optional[float
 def summarize_query(query: QueryDict) -> dict:
     """A few words about a query, for the status page and the job history.
 
-    Node and edge counts, the first pinned CURIEs and predicates, and the
-    requested timeout: enough to recognise a query in a list, small enough to
-    store with every job.
+    Node and edge counts, the first pinned CURIEs (and how many there are in
+    all), the first categories and predicates, and the requested timeout:
+    enough to recognise a query in a list, small enough to store with every
+    job.  The whole query of a job still on a stream is
+    :meth:`JobQueue.find_job`'s to give.
 
     Examples:
         >>> summarize_query({"message": {"query_graph": {
         ...     "nodes": {"n0": {"ids": ["CHEBI:6801"]}, "n1": {"categories": ["biolink:Gene"]}},
         ...     "edges": {"e0": {"subject": "n0", "object": "n1", "predicates": ["biolink:affects"]}}}},
-        ...     "parameters": {"timeout": 30}})
-        {'nodes': 2, 'edges': 1, 'ids': ['CHEBI:6801'], 'predicates': ['biolink:affects'], 'timeout': 30}
+        ...     "parameters": {"timeout": 30}}) == {
+        ...     'nodes': 2, 'edges': 1, 'ids': ['CHEBI:6801'], 'id_count': 1,
+        ...     'categories': ['biolink:Gene'], 'predicates': ['biolink:affects'],
+        ...     'timeout': 30}
+        True
         >>> summarize_query({"message": {}})
-        {'nodes': 0, 'edges': 0, 'ids': [], 'predicates': []}
+        {'nodes': 0, 'edges': 0, 'ids': [], 'id_count': 0, 'categories': [], 'predicates': []}
     """
     message = query.get("message") or {}
     query_graph: Mapping[str, Any] = message.get("query_graph") or {}
     nodes = query_graph.get("nodes") or {}
     edges = query_graph.get("edges") or {}
     ids = [i for node in nodes.values() for i in (node.get("ids") or [])]
+    categories = [c for node in nodes.values() for c in (node.get("categories") or [])]
     predicates = [p for edge in edges.values() for p in (edge.get("predicates") or [])]
     summary: dict = {
         "nodes": len(nodes),
         "edges": len(edges),
         "ids": ids[:3],
+        "id_count": len(ids),
+        "categories": categories[:3],
         "predicates": predicates[:3],
     }
     parameters = query.get("parameters") or {}
@@ -1149,6 +1157,41 @@ class JobQueue:
                 }
             )
         return letters
+
+    def find_job(self, job_id: str, scan: int = 1000) -> Optional[tuple[str, Job]]:
+        """A job still on a stream, whole, by its id or the start of it.
+
+        Looks at the jobs in flight, then the dead letters (newest first),
+        then the rest of the job stream: jobs waiting for a worker and
+        finished ones not yet trimmed.  A finished job is gone once
+        :meth:`trim` has run.
+
+        Args:
+            job_id: The job's id, or a prefix of it (the status page shows
+                the first eight characters).
+            scan: The most entries read from each stream.
+
+        Returns:
+            ``(state, job)``, the state being ``"running"``, ``"dead"`` or
+            ``"queued"``; None when no job on a stream matches.
+        """
+        if not job_id:
+            return None
+        running = {entry["entry_id"].encode() for entry in self.pending_entries(scan)}
+        found: Optional[tuple[str, Job]] = None
+        for entry_id, fields in _entries(self._r.xrange(self.stream, count=scan)):
+            job = Job.from_bytes(fields[b"job"])
+            if job.job_id.startswith(job_id):
+                if entry_id in running:
+                    return "running", job
+                found = found or ("queued", job)
+        for _entry_id, fields in _entries(
+            self._r.xrevrange(self.dead_stream, count=scan)
+        ):
+            job = Job.from_bytes(fields[b"job"])
+            if job.job_id.startswith(job_id):
+                return "dead", job
+        return found
 
     def dead_letter_count(self) -> int:
         """How many jobs have been dead-lettered (the dead stream's length)."""

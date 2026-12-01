@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     debug_paths_tsv: str = ""
     large_result_threshold: int = 1_000_000
     max_path_limit: int = 200_000
+    # A query is refused (QueryTooLarge, no results) once the process's
+    # anonymous RSS passes this many MB while it runs: the backstop for a
+    # query that grows before, or without, a join for max_path_limit to
+    # count.  Checked wherever the timeout is, so it is prompt but not
+    # exact; keep it well under the container's memory limit.  0 disables.
+    query_memory_limit_mb: int = 0
 
     # Default service URL for the literature_cooccurrence annotator plugin.
     # Empty disables the plugin unless a request supplies its own service_url.

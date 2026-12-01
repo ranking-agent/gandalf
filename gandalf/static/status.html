@@ -54,6 +54,7 @@
   tr:last-child td { border-bottom: 0; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; }
+  td a { color: inherit; }
   td.query { color: var(--ink-2); max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .empty { color: var(--muted); padding: 8px; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin-top: 6px; }
@@ -156,11 +157,14 @@
   const querySummary = (q) => {
     if (!q) return "";
     const parts = [`${q.nodes}n/${q.edges}e`];
-    if (q.ids && q.ids.length) parts.push(q.ids.join(", "));
+    if (q.ids && q.ids.length) parts.push(q.ids.join(", ") + (q.id_count > q.ids.length ? ` +${fmtN(q.id_count - q.ids.length)} more` : ""));
+    if (q.categories && q.categories.length) parts.push(q.categories.map((c) => c.replace("biolink:", "")).join(", "));
     if (q.predicates && q.predicates.length) parts.push(q.predicates.map((p) => p.replace("biolink:", "")).join(", "));
     if (q.timeout != null) parts.push("t=" + q.timeout + "s");
     return parts.join(" · ");
   };
+  // A job still on a stream links to its whole query (status/jobs/<id>).
+  const jobLink = (id) => `<a href="status/jobs/${encodeURIComponent(id)}" target="_blank" rel="noopener" title="Open this job's full query">${esc(id.slice(0, 8))}</a>`;
   const table = (el, headers, rows, empty) => {
     if (!rows.length) { el.innerHTML = `<tr><td class="empty">${esc(empty)}</td></tr>`; return; }
     el.innerHTML = "<thead><tr>" + headers.map((h) => `<th class="${h.num ? "num" : ""}">${esc(h.label)}</th>`).join("") + "</tr></thead>" +
@@ -348,7 +352,7 @@
       const w = (d.workers && d.workers.reports) || [];
       table($("workers"), [{label: "Worker"}, {label: "State"}, {label: "Current job"}, {label: "Query"}, {label: "Running for", num: true}, {label: "Done", num: true}, {label: "Last outcome"}, {label: "Anon RSS", num: true}, {label: "Seen", num: true}],
         w.map((r) => [td(esc(r.name), "mono"), td(badge(r.stopping === "true" ? "stopping" : r.state, r.stopping === "true" ? "stopping" : r.state)),
-          td(r.job_id ? esc(r.job_id.slice(0, 8)) + (r.job_deliveries > 1 ? ` <span class="meta">(attempt ${esc(r.job_deliveries)})</span>` : "") : "", "mono"),
+          td(r.job_id ? jobLink(r.job_id) + (r.job_deliveries > 1 ? ` <span class="meta">(attempt ${esc(r.job_deliveries)})</span>` : "") : "", "mono"),
           td(esc(querySummary(r.job_query)), "query"), td(r.job_elapsed_s != null ? fmtS(r.job_elapsed_s) : "", "num"),
           td(fmtN(r.jobs_done) + (r.max_jobs ? `<span class="meta"> / ${fmtN(r.max_jobs)}</span>` : ""), "num"),
           td(r.last_outcome ? outcome(r.last_outcome) : ""),
@@ -363,7 +367,7 @@
         d.queue.pending_entries.map((p) => [td(esc(p.entry_id), "mono"), td(esc(p.consumer), "mono"), td(fmtS(p.idle_s), "num"), td(fmtN(p.deliveries), "num")]),
         "Nothing in flight.");
       table($("dead"), [{label: "When"}, {label: "Job"}, {label: "Mode"}, {label: "Deliveries", num: true}, {label: "Query"}],
-        d.queue.recent_dead_letters.map((x) => [td(fmtT(x.dead_at)), td(esc(x.job_id.slice(0, 8)), "mono"), td(esc(x.mode)), td(fmtN(x.deliveries), "num"), td(esc(querySummary(x.query)), "query")]),
+        d.queue.recent_dead_letters.map((x) => [td(fmtT(x.dead_at)), td(jobLink(x.job_id), "mono"), td(esc(x.mode)), td(fmtN(x.deliveries), "num"), td(esc(querySummary(x.query)), "query")]),
         "None. A dead letter is a job that killed the worker running it, twice.");
     }
     table($("http"), [{label: "Route"}, {label: "Status"}, {label: "Count", num: true}],

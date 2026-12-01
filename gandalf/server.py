@@ -637,6 +637,44 @@ def status_json(
         raise HTTPException(503, f"Queue unavailable: {type(exc).__name__}") from exc
 
 
+@APP.get("/status/jobs/{job_id}", include_in_schema=False)
+def status_job(job_id: str) -> Response:
+    """The whole request of a job that is running, waiting or dead-lettered.
+
+    The status page's tables show a few words about each query; this is the
+    query itself, as the API normalized it, to read or to send again.
+    *job_id* may be the first eight or more characters of the id.  A job
+    that finished normally is gone from the stream soon after, and is a 404.
+    """
+    if QUEUE is None:
+        raise HTTPException(404, "No queue is configured")
+    if len(job_id) < 8:
+        raise HTTPException(400, "Give at least the first 8 characters of the job id")
+    try:
+        found = QUEUE.find_job(job_id)
+    except redis.RedisError as exc:
+        raise HTTPException(503, f"Queue unavailable: {type(exc).__name__}") from exc
+    if found is None:
+        raise HTTPException(404, "No running, waiting or dead-lettered job has that id")
+    state, job = found
+    return Response(
+        orjson.dumps(
+            {
+                "job_id": job.job_id,
+                "state": state,
+                "mode": job.mode,
+                "accepted_at": job.accepted_at,
+                "timeout": job.budget,
+                "callback": job.callback,
+                "request_id": job.request_id,
+                "query": job.query,
+            },
+            option=orjson.OPT_INDENT_2,
+        ),
+        media_type="application/json",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Meta Knowledge Graph (Plater-compatible)
 # ---------------------------------------------------------------------------
