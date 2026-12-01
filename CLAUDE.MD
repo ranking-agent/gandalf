@@ -60,6 +60,7 @@ gandalf/
 ├── loader.py         # JSONL to graph conversion
 ├── edge_id_store.py  # Original edge IDs (memory-mapped JSON blob)
 ├── node_categories.py  # Per-node category index (memory-mapped)
+├── attribute_columns.py  # Columns of filtered attribute values (memory-mapped)
 ├── node_annotations.py  # Build-time node annotation (biothings_annotator)
 ├── trapi.py          # TRAPI 2.0 envelope, query parameters, timeouts
 ├── search/           # Search & path finding (package)
@@ -131,8 +132,9 @@ Keep it that way:
   Qualifiers, sources and knowledge_level / agent_type are interned, so
   `EdgeConstraints.permits_mask` tests each once per *distinct value* among
   the edges (`EdgePropertyStore.pool_mask`) and indexes the verdicts back
-  out.  Only edge attribute constraints, whose data is unique to an edge,
-  are read edge by edge, last, on what passed everything else.
+  out.  Edge attribute constraints, whose data is unique to an edge, come
+  last, on what passed everything else: from the attribute columns where
+  they can answer, else read from LMDB in one transaction per step.
 - **A QNode's categories are checked against the category index**
   (`graph.node_categories`, `gandalf/node_categories.py`): one small integer
   per node naming which of the few hundred distinct category lists it has,
@@ -141,8 +143,40 @@ Keep it that way:
   `python -m gandalf.node_categories GRAPH_DIR` adds it to a graph already
   built.  A graph saved before it existed loads without it and falls back to reading each candidate node's record
   from the node store (once per node per edge query, batched per step) --
-  the same answers, slower.  Node filters and node attribute constraints
-  always take that per-node route, on the nodes whose categories passed.
+  the same answers, slower.
+- **Filtered attribute values are columns** (`graph.attribute_columns`,
+  `gandalf/attribute_columns.py`): `biolink:information_content` as one
+  float64 per node, and each edge's `biolink:publications` as integer PubMed
+  accessions (offsets + values, like a CSR), memory-mapped next to the CSR.
+  Node and edge attribute constraints and the `min_information_content`
+  filter read them instead of decoding records.  A column only serves what
+  it answers *exactly* as `matches_attribute_constraints` would; other
+  operators, attributes or values, and the records it lists as
+  `irregular`, fall back to the record (`prefilter`).  So a column can never
+  change an answer -- `tests/test_attribute_columns.py` checks that on
+  randomized awkward values; extend it with any new column.  `save_mmap`
+  writes them, and `python -m gandalf.attribute_columns GRAPH_DIR` adds them
+  (and `NodeIdStore` / `NodeNameStore`, the node IDs and names as
+  memory-mapped blobs for responses) to a graph already built.
+- **Dehydrated responses read no node records.**  Each node's name comes
+  from `graph.node_name_store` and its most specific categories from the
+  category index, resolved once per distinct category list per graph
+  (`graph.most_specific_categories`), in `_dehydrated_node_cache`
+  (`search/reconstruct.py`).  A graph without either file falls back to
+  `_node_cache_from_records`.  `tests/test_dehydrated_nodes.py` checks the
+  two give byte-identical responses.
+- **Node attributes are stored as response JSON** (`node_store.py`,
+  `encode_properties`), as edge attributes are: a full response built with
+  `attributes_as_json=True` (the server) carries each node's `attributes`
+  as those `bytes`, and `to_fragments` hands them to orjson.  Every other
+  node-store reader gets lists.  Code that touches a response node's
+  attributes -- annotator plugins -- goes through
+  `gandalf.trapi.node_attributes(node)`.  A record in the older msgpack form
+  still reads correctly; `tests/test_node_attributes_json.py` checks full
+  responses are byte-identical from either form.
+- **Node filter plugins may judge a batch**: a filter with a
+  `mask(graph, node_idxes)` method is called once per step
+  (`node_filter_mask`) instead of once per node.
 - **Steps are bounded.**  Pinned nodes are read in runs of about
   `TRAVERSAL_CHUNK_EDGES` candidate edges, so the working arrays stay a few
   megabytes however many nodes are pinned.
@@ -278,17 +312,21 @@ Two rules follow:
   its place in the edge.  `tests/test_edge_attributes_json.py` checks both
   modes serialize to the same bytes.
 
-**Single-path results are written straight to JSON.**  The server also calls
+**Plain results are written straight to JSON.**  The server also calls
 `lookup(..., results_as_json=True)`.  Nearly every result on a large query
-comes from one path whose subclass matches are identities (the single-path
-fast path above); `_single_path_json` writes all of those at once rather
-than building them one by one: it picks them out with NumPy masks, builds
-each unique edge's KG entry once, and fills a JSON template fixed by the
-query graph with each result's IDs, encoded once each.  Runs of consecutive
-results become single `bytes` entries of `message["results"]`, among the
-results the per-group loop still builds as dicts (multi-path, inferred edges,
-edges without IDs, ALL/COLLATE queries); `to_fragments` hands them to orjson
-as Fragments.  The rules:
+needs no inferred edge: its subclass matches are identities.
+`_single_path_json` writes all of those at once rather than building them
+one by one -- single-path results (the fast path above) and, with
+`_MULTI_PATH_JSON`, multi-path ones too: it picks them out with NumPy masks,
+works out each multi-path result's edge bindings with the loop's dedup rule
+(stored subject, predicate, stored object, and `_edge_content_key`, as
+integers via `_content_key_ids`, cached per graph), builds each unique
+edge's KG entry once, and fills a JSON template fixed by the query graph
+with each result's IDs, encoded once each.  Runs of consecutive results
+become single `bytes` entries of `message["results"]`, among the results the
+per-group loop still builds as dicts (inferred edges, edges without IDs,
+ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.  The
+rules:
 - **Read or change results through `gandalf.trapi.response_results(response)`**
   (response annotator plugins included), which decodes them in place.
 - **Output stays byte-identical to the dict path**, results and
