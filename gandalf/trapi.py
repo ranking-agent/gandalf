@@ -74,6 +74,7 @@ from typing_extensions import NotRequired, TypedDict
 from gandalf.biolink import NAMED_THING
 from gandalf.config import settings
 from gandalf.logging_config import log_timestamp
+from gandalf.memory import rss_anon_kb
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ class QueryTimeout(Exception):
 
 
 class QueryTooLarge(Exception):
-    """Raised when a join would build more paths than ``max_path_limit`` allows.
+    """Raised when a query outgrows ``max_path_limit`` or ``query_memory_limit_mb``.
 
     The query is refused rather than answered with a truncated result set:
     a client cannot tell which results a truncation dropped.
@@ -155,11 +156,20 @@ def resolve_timeout(parameters: Optional[QueryParametersDict]) -> Optional[float
     return requested
 
 
-class Deadline:
-    """A wall-clock budget for one query, checked at coarse stage boundaries.
+#: Seconds between two readings of the process's memory by one Deadline.
+_MEMORY_CHECK_SECONDS = 0.25
 
-    An instance with no budget is falsy and :meth:`check` is a no-op, so the
-    unlimited path costs nothing.
+
+class Deadline:
+    """One query's limits: a wall-clock budget and the server's memory ceiling.
+
+    Checked at stage boundaries, on every step of an edge traversal and
+    every few thousand results.  An instance with neither limit is falsy and
+    :meth:`check` is a no-op, so the unlimited path costs nothing.
+
+    The memory ceiling is ``settings.query_memory_limit_mb``, read when the
+    instance is made, against the process's anonymous RSS: a query that
+    takes the process past it is refused with :class:`QueryTooLarge`.
 
     Examples:
         >>> bool(Deadline(None))
@@ -172,11 +182,13 @@ class Deadline:
         gandalf.trapi.QueryTimeout: query exceeded the 1e-07s timeout during qedge
     """
 
-    __slots__ = ("budget", "_start")
+    __slots__ = ("budget", "memory_limit_kb", "_start", "_memory_checked")
 
     def __init__(self, budget: Optional[float]):
         self.budget = budget
+        self.memory_limit_kb = max(settings.query_memory_limit_mb, 0) * 1024
         self._start = time.monotonic()
+        self._memory_checked = self._start
 
     @classmethod
     def started_ago(cls, budget: Optional[float], elapsed: float) -> "Deadline":
@@ -202,7 +214,7 @@ class Deadline:
         return deadline
 
     def __bool__(self) -> bool:
-        return self.budget is not None
+        return self.budget is not None or self.memory_limit_kb > 0
 
     @property
     def elapsed(self) -> float:
@@ -215,14 +227,35 @@ class Deadline:
         return self.budget is not None and self.elapsed > self.budget
 
     def check(self, stage: str) -> None:
-        """Raise :class:`QueryTimeout` if the budget has been spent.
+        """Raise if the query has run out of time or taken too much memory.
+
+        Memory is read at most every ``_MEMORY_CHECK_SECONDS``, so checking
+        often stays cheap.
 
         Args:
             stage: What the query was doing, named in the error and the log.
+
+        Raises:
+            QueryTimeout: The time budget has been spent.
+            QueryTooLarge: The process is over ``query_memory_limit_mb``.
         """
         if self.expired:
             raise QueryTimeout(
                 f"query exceeded the {self.budget}s timeout during {stage}"
+            )
+        if self.memory_limit_kb <= 0:
+            return
+        now = time.monotonic()
+        if now - self._memory_checked < _MEMORY_CHECK_SECONDS:
+            return
+        self._memory_checked = now
+        used_kb = rss_anon_kb()
+        if used_kb > self.memory_limit_kb:
+            raise QueryTooLarge(
+                f"Query too large: it took this server to {used_kb // 1024:,} MB "
+                f"of memory during {stage}, over its limit of "
+                f"{self.memory_limit_kb // 1024:,} MB. Narrow it with more "
+                "specific ids, categories or predicates."
             )
 
 

@@ -11,6 +11,8 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
+from gandalf import trapi
+from gandalf.config import settings
 from gandalf.search import lookup, reconstruct
 from gandalf.search.edge_constraints import (
     AllowDeny,
@@ -22,6 +24,7 @@ from gandalf.trapi import (
     SCHEMA_VERSION,
     Deadline,
     QueryTimeout,
+    QueryTooLarge,
     TimeoutNotSatisfiable,
     resolve_timeout,
 )
@@ -381,6 +384,43 @@ class TestDeadline:
         assert any("timeout" in entry["message"] for entry in response["logs"])
 
 
+class TestMemoryLimit:
+    """Over ``query_memory_limit_mb`` the query is refused, the process kept."""
+
+    def test_no_limit_is_no_check(self, monkeypatch):
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 0)
+        deadline = Deadline(None)
+        assert not deadline
+        deadline.check("edge query")
+
+    def test_a_limit_makes_the_deadline_worth_checking(self, monkeypatch):
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 1_000_000)
+        deadline = Deadline(None)
+        assert deadline
+        monkeypatch.setattr(trapi, "_MEMORY_CHECK_SECONDS", 0.0)
+        deadline.check("edge query")  # far under it
+
+    def test_memory_is_read_at_most_every_interval(self, monkeypatch):
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 1)
+        deadline = Deadline(None)
+        deadline.check("edge query")  # within the interval of its start
+        monkeypatch.setattr(trapi, "_MEMORY_CHECK_SECONDS", 0.0)
+        with pytest.raises(QueryTooLarge, match="edge query, over its limit of 1 MB"):
+            deadline.check("edge query")
+
+    def test_lookup_refuses_a_query_that_passes_it(
+        self, graph, bmt, monkeypatch  # noqa: F811
+    ):
+        # 1 MB is under what any Python process holds, so the first check
+        # refuses the query.
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 1)
+        monkeypatch.setattr(trapi, "_MEMORY_CHECK_SECONDS", 0.0)
+        response = lookup(graph, affects_query(), bmt=bmt, deadline=Deadline(None))
+        assert response["status"] == "QueryTooLarge"
+        assert response["message"]["results"] == []
+        assert "limit of 1 MB" in response["description"]
+
+
 class TestPathLimit:
     """Over ``max_path_limit`` the query is refused, never truncated."""
 
@@ -408,6 +448,19 @@ class TestPathLimit:
         response = lookup(graph, affects_query(), bmt=bmt)
         assert response.get("status", "Success") == "Success"
         assert len(response["message"]["results"]) == len(full)
+
+    def test_a_query_with_no_join_is_counted_too(
+        self, graph, bmt, monkeypatch  # noqa: F811
+    ):
+        # Without the subclass rewrite a one-hop query has one edge and no
+        # join, so its only paths are that edge's matches.
+        full = lookup(graph, affects_query(), bmt=bmt, subclass=False)
+        assert len(full["message"]["results"]) > 1
+        monkeypatch.setattr(reconstruct, "MAX_PATH_LIMIT", 1)
+        response = lookup(graph, affects_query(), bmt=bmt, subclass=False)
+        assert response["status"] == "QueryTooLarge"
+        assert response["message"]["results"] == []
+        assert "limit of 1" in response["description"]
 
     def test_endpoint_answers_200_with_the_refusal(
         self, server, monkeypatch  # noqa: F811

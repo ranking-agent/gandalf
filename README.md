@@ -507,7 +507,8 @@ The server is configured via environment variables (prefixed with `GANDALF_`):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GANDALF_LARGE_RESULT_THRESHOLD` | `1000000` | Path count threshold for auto-dehydrated responses |
-| `GANDALF_MAX_PATH_LIMIT` | `200000` | Max intermediate paths during joins (0 = unlimited). A query that would build more is refused with a `QueryTooLarge` response and no results, never a truncated result set |
+| `GANDALF_MAX_PATH_LIMIT` | `200000` | Max paths at any point of a query: its first edge's matches, then each join's output (0 = unlimited). A query that would build more is refused with a `QueryTooLarge` response and no results, never a truncated result set |
+| `GANDALF_QUERY_MEMORY_LIMIT_MB` | `0` | Refuse a query (`QueryTooLarge`, no results) once the process's anonymous RSS passes this many MB while it runs (0 = no limit). Checked wherever the timeout is: between stages, on every step of an edge scan, and every few thousand results. Keep it well under the container's memory limit, which otherwise ends the query by killing the worker |
 | `GANDALF_DEBUG_PATHS_TSV` | _(empty)_ | File path to write debug TSV of reconstructed paths |
 
 ### TRAPI
@@ -700,7 +701,11 @@ Prometheus or Jaeger -- so it works for anyone who can reach the API:
   holding open for a result (`gandalf_sync_waiting`; each pod counts its
   own);
 - every worker: idle or running what, for how long, jobs done, last
-  outcome, memory, last seen;
+  outcome, memory, last seen.  The job id links to
+  `GET /status/jobs/<job id>`, the job's whole request as JSON (the table
+  shows only its first ids, categories and predicates); it answers for a
+  job that is running, waiting or dead-lettered, and 404 once a finished
+  job has been trimmed from the stream;
 - the recent jobs with outcome, queue wait, run time and size, and a
   jobs-per-minute chart with p50/p95 latencies over the last 5 minutes,
   hour and day;

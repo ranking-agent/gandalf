@@ -55,6 +55,8 @@ def query_subclass_edge(
         start_idxes: Indices for the child (subject) side, or None
         end_idxes: Indices for the superclass (object) side
         depth: Maximum subclass_of hops
+        deadline: The query's :class:`~gandalf.trapi.Deadline`, checked on
+            every traversal step.
         logger: Logger to emit this query's records to.  Defaults to the
             module logger.
 
@@ -134,6 +136,7 @@ def query_edge(
     end_node_constraints: Optional[list] = None,
     pair_targets: Optional[dict[int, set[int]]] = None,
     logger: Optional[logging.Logger] = None,
+    deadline=None,
 ) -> EdgeMatches:
     """Query for a single edge with given constraints.
 
@@ -227,6 +230,7 @@ def query_edge(
                 other_ok=_NodeCheck(
                     graph, end_categories, node_filters, end_node_constraints
                 ),
+                deadline=deadline,
             )
             _record_traversal_metrics(graph, total_neighbors, slow_nodes)
 
@@ -254,6 +258,7 @@ def query_edge(
                 other_ok=_NodeCheck(
                     graph, start_categories, node_filters, start_node_constraints
                 ),
+                deadline=deadline,
             )
             _record_traversal_metrics(graph, total_neighbors, slow_nodes)
 
@@ -287,6 +292,7 @@ def query_edge(
                 start_ok=_NodeCheck(graph, None, None, start_node_constraints),
                 end_ok=_NodeCheck(graph, None, None, end_node_constraints),
                 pair_targets=pair_targets,
+                deadline=deadline,
             )
             _record_traversal_metrics(graph, total_neighbors, slow_nodes)
 
@@ -530,6 +536,7 @@ def _query_from_pinned(
     edge_constraints,
     pinned_ok: "_NodeCheck",
     other_ok: "_NodeCheck",
+    deadline=None,
 ) -> tuple[list, int, list]:
     """Cases 1 and 2: search from the pinned end of an edge to its open end.
 
@@ -565,6 +572,10 @@ def _query_from_pinned(
     total_neighbors = 0
     slow_nodes: list[tuple] = []
     for start, end in _steps(weights, TRAVERSAL_CHUNK_EDGES):
+        # The matches so far are all held until the last step, so a scan
+        # that outruns the query's time or memory stops here, not after it.
+        if deadline:
+            deadline.check("edge query")
         t_step = time.perf_counter()
         step_nodes = nodes[start:end]
         scanned, (owner, pinned, other, pred_ids, fwd_edge_idx) = _read_edges(
@@ -632,6 +643,7 @@ def _query_both_pinned(
     start_ok: "_NodeCheck",
     end_ok: "_NodeCheck",
     pair_targets=None,
+    deadline=None,
 ) -> tuple[list, int, list]:
     """Case 3: Both ends pinned - intersection search.
 
@@ -694,6 +706,8 @@ def _query_both_pinned(
             nodes = nodes[nodes_ok.mask(nodes)]
         weights = _degrees(graph, nodes, incoming=False)
         for start, end in _steps(weights, TRAVERSAL_CHUNK_EDGES):
+            if deadline:
+                deadline.check("edge query")
             t_step = time.perf_counter()
             scanned, (_owner, pinned, other, pred_ids, fwd_edge_idx) = _read_edges(
                 graph,

@@ -233,6 +233,46 @@ def test_trim_keeps_waiting_and_running_jobs(queue):
     assert queue.receive("a", block_seconds=0.1) is not None
 
 
+def test_find_job_gives_the_whole_query_of_a_job_on_a_stream(queue):
+    big = {"message": {"query_graph": {"nodes": {"n0": {"ids": ["A:1", "A:2"]}}}}}
+    running, waiting = Job.new(big), Job.new(dict(ONE_HOP))
+    queue.enqueue(running)
+    queue.enqueue(waiting)
+    queue.receive("a", block_seconds=0.1)
+    state, job = queue.find_job(running.job_id[:8])
+    assert (state, job.query) == ("running", big)
+    assert queue.find_job(waiting.job_id) == ("queued", waiting)
+    assert queue.find_job("0" * 32) is None
+    assert queue.find_job("") is None
+
+
+def test_find_job_finds_a_dead_letter(queue):
+    job = Job.new(dict(ONE_HOP))
+    queue.enqueue(job)
+    queue.receive("a", block_seconds=0.1)
+    time.sleep(0.25)
+    queue.receive("b", block_seconds=0.1)
+    time.sleep(0.25)
+    assert queue.receive("c", block_seconds=0.1).poisoned
+    assert queue.find_job(job.job_id) == ("dead", job)
+
+
+def test_status_job_serves_the_full_query(api, queue):
+    job = Job.new(dict(ONE_HOP), budget=30.0, request_id="req-1")
+    queue.enqueue(job)
+    resp = api.get(f"/status/jobs/{job.job_id[:8]}")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["query"] == ONE_HOP
+    assert (body["job_id"], body["state"], body["timeout"]) == (
+        job.job_id,
+        "queued",
+        30.0,
+    )
+    assert api.get("/status/jobs/" + "0" * 32).status_code == 404
+    assert api.get("/status/jobs/abc").status_code == 400
+
+
 def test_trim_without_a_group_or_deliveries_does_nothing(queue, client):
     queue.enqueue(Job.new(dict(ONE_HOP)))
     assert queue.trim() == 0

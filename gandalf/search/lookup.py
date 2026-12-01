@@ -441,6 +441,7 @@ def _lookup_inner(
                 end_node_constraints=end_node_constraints,
                 pair_targets=pair_targets,
                 logger=logger,
+                deadline=deadline,
             )
 
         # Store results for this edge
