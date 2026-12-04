@@ -36,6 +36,34 @@ python scripts/benchmarks/bench_lookup.py compare \
     bench_results/baseline.json bench_results/after.json
 ```
 
+`compare` prints each query's time before and after (alone, and with
+serialization), the stage breakdown, and the time spent reading edge
+attributes from the store.
+
+### Comparing across a graph format change
+
+When the change needs a rebuilt graph, the old code cannot open the new
+graph, so run each side from its own checkout against its own graph, built
+from the same JSONL files, with the same query file:
+
+```bash
+# Before: the old commit in a second checkout, against the old graph
+git worktree add ../gandalf-before <commit before the change>
+python ../gandalf-before/scripts/benchmarks/bench_lookup.py run \
+    --graph /data/graph_old --queries queries.json \
+    --label before --out bench_results/before.json
+
+# After: this checkout, against the rebuilt graph
+python scripts/benchmarks/bench_lookup.py run \
+    --graph /data/graph_new --queries queries.json \
+    --label after --out bench_results/after.json \
+    --compare bench_results/before.json
+```
+
+Each script imports the `gandalf` beside it, so one Python environment
+serves both.  The fingerprints confirm the two graphs give the same
+answers.
+
 The query file holds either one TRAPI request body or a JSON list of them,
 the same JSON you would POST to `/query`.  Like the server, the benchmark
 scripts ask `lookup()` for edge attributes as their stored JSON

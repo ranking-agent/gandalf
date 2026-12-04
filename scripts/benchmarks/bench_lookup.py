@@ -544,6 +544,21 @@ def print_compare(base: dict, new: dict) -> bool:
             cells.append(f"{_fmt_ms(before)}->{_fmt_ms(after)}")
         print(f"{q['name']:<38}" + "".join(f"{c:>22}" for c in cells))
 
+    # Reports from before the record stores call this entry "lmdb".
+    print("\nAttribute reads (profiled run, before -> after):")
+    print(f"{'query':<38}{'records':>12}{'before':>10}{'after':>10}{'speedup':>9}")
+    for q in new["queries"]:
+        b = base_by_name.get(q["name"])
+        if b is None:
+            continue
+        before = (b.get("attribute_store") or b.get("lmdb") or {}).get("ms")
+        store = q.get("attribute_store") or q.get("lmdb") or {}
+        after = store.get("ms")
+        print(
+            f"{q['name']:<38}{store.get('keys', 0):>12,}"
+            f"{_fmt_ms(before):>10}{_fmt_ms(after):>10}{_ratio(before, after):>9}"
+        )
+
     if not all_same:
         print("\nWARNING: results changed for at least one query (see 'results').")
     return all_same
