@@ -3,7 +3,7 @@
 A record URL names one edge's row at its source, so it is unique per edge:
 kept in the interned source lists it made every list unique and the pools
 cost 2.8 GB of private memory per process on the Translator graph.  The
-loader now stores the URLs per edge in ``edge_source_urls.lmdb`` and every
+loader now stores the URLs per edge in the ``edge_source_urls`` store and every
 full response puts them back exactly where they were.
 """
 
@@ -178,5 +178,5 @@ def test_graph_without_urls_has_no_store(tmp_path):
     plain = build_graph_from_jsonl(EDGES_FILE, NODES_FILE)
     assert plain.source_urls_store is None
     plain.save_mmap(tmp_path / "g")
-    assert not (tmp_path / "g" / "edge_source_urls.lmdb").exists()
+    assert not list((tmp_path / "g").glob("edge_source_urls*"))
     assert CSRGraph.load_mmap(tmp_path / "g").source_urls_store is None

@@ -40,7 +40,7 @@ Measurement:
       median and min.  The profiler itself costs time, so it never runs
       during a timed run.
     * One extra run with ``profile=True`` supplies the per-stage breakdown
-      and LMDB call totals.
+      and attribute-store call totals.
     * With ``--memory``, one more run under ``tracemalloc`` records the peak
       Python + NumPy allocation during the query.  It is opt-in because
       tracing slows the run several-fold.  (Process RSS is no use here:
@@ -373,11 +373,11 @@ def bench_query(
         on_run("memory ", (time.perf_counter() - t0) * 1000.0)
     record["stages_ms"] = {label: stage_ms(tree, path) for label, path in STAGE_COLUMNS}
     record["num_paths"] = tree.get("metrics", {}).get("num_paths")
-    lmdb = tree.get("lmdb") or {}
-    record["lmdb"] = {
-        "calls": lmdb.get("calls", 0),
-        "keys": lmdb.get("total_keys", 0),
-        "ms": lmdb.get("total_ms", 0.0),
+    store = tree.get("attribute_store") or {}
+    record["attribute_store"] = {
+        "calls": store.get("calls", 0),
+        "keys": store.get("total_keys", 0),
+        "ms": store.get("total_ms", 0.0),
     }
     return record
 

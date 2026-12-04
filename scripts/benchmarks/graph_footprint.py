@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """What every file of a built graph holds, and what it could shrink to.
 
-``attribute_compression.py`` sizes the records inside the LMDB stores.  This
-covers the rest of the directory, file by file:
+File by file:
 
 * ``.npy`` arrays: dtype and shape, the value range and the narrowest dtype
   that holds it, how much of a float column is NaN (and what it would take
@@ -11,8 +10,11 @@ covers the rest of the directory, file by file:
 * ``.bin`` blobs with their offsets (edge IDs, node IDs, node names): record
   lengths, whether they are all one length, how many are distinct, and zstd
   per record with a trained dictionary.
-* LMDB directories: the file's size against the pages its databases use, so
-  free pages left by the build show up, and each named database's share.
+* compressed record stores (edge attributes, source URLs, node properties;
+  a ``.bin`` with a ``.dict`` beside it): how many indices hold a record,
+  the records' size before compression, and the ratio.
+* LMDB directories (the plugin traversal metadata): the file's size against
+  the pages its databases use, and each named database's share.
 * ``traversal_metadata.lmdb``: bytes per plugin namespace.
 * everything else by size.
 
@@ -128,9 +130,58 @@ def describe_array(path: Path, sample_budget: int) -> dict:
 
 
 def offsets_for(blob: Path) -> Optional[Path]:
-    """The offsets array of a blob: ``edge_ids.bin`` -> ``edge_id_offsets.npy``."""
-    candidate = blob.with_name(blob.stem[:-1] + "_offsets.npy")
-    return candidate if candidate.exists() else None
+    """The offsets array of a blob: ``edge_ids.bin`` -> ``edge_id_offsets.npy``,
+    or for a record store ``edge_attributes.bin`` ->
+    ``edge_attributes_offsets.npy``."""
+    for stem in (blob.stem, blob.stem[:-1]):
+        candidate = blob.with_name(stem + "_offsets.npy")
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def describe_record_store(path: Path, sample: int) -> dict:
+    """A compressed record store's blob (see ``gandalf.record_store``)."""
+    dictionary = path.with_suffix(".dict").read_bytes()
+    out: dict = {
+        "kind": "records",
+        "bytes": path.stat().st_size,
+        "dictionary_bytes": len(dictionary),
+        "options": [],
+    }
+    offsets_path = offsets_for(path)
+    if offsets_path is None or not out["bytes"]:
+        return out
+    offsets = np.load(offsets_path, mmap_mode="r")
+    blob = np.memmap(path, dtype=np.uint8, mode="r")
+    lengths = np.diff(offsets)
+    present = np.flatnonzero(lengths)
+    out.update(
+        {
+            "indices": len(lengths),
+            "records": len(present),
+            "offsets_file": offsets_path.name,
+            "mean_stored_length": float(lengths[present].mean()),
+        }
+    )
+    decompressor = (
+        zstandard.ZstdDecompressor(dict_data=zstandard.ZstdCompressionDict(dictionary))
+        if dictionary
+        else zstandard.ZstdDecompressor()
+    )
+    picks = present[
+        np.unique(
+            np.linspace(0, len(present) - 1, min(sample, len(present)), dtype=np.int64)
+        )
+    ]
+    stored = raw = 0
+    for i in picks.tolist():
+        frame = bytes(blob[offsets[i] : offsets[i + 1]])
+        stored += len(frame)
+        raw += len(decompressor.decompress(frame))
+    out["ratio"] = raw / stored
+    out["uncompressed_bytes"] = out["bytes"] * out["ratio"]
+    return out
 
 
 def describe_blob(path: Path, sample: int) -> dict:
@@ -279,6 +330,8 @@ def describe(graph: Path, args: argparse.Namespace) -> List[dict]:
             entry = {"kind": "directory", "bytes": size, "options": []}
         elif path.suffix == ".npy":
             entry = describe_array(path, args.sample_mb * _MB)
+        elif path.suffix == ".bin" and path.with_suffix(".dict").exists():
+            entry = describe_record_store(path, args.sample)
         elif path.suffix == ".bin":
             entry = describe_blob(path, args.sample)
         else:
@@ -313,6 +366,13 @@ def detail(entry: dict) -> List[str]:
                 f"{100 * entry['distinct_fraction_in_sample']:.0f}% distinct in the "
                 f"sample; e.g. {entry['examples'][0]}"
             )
+    elif kind == "records" and "records" in entry:
+        lines.append(
+            f"{entry['records']:,} records over {entry['indices']:,} indices, "
+            f"mean {entry['mean_stored_length']:.0f} B stored; "
+            f"{_size(entry['uncompressed_bytes']).strip()} before compression "
+            f"({entry['ratio']:.1f}x)"
+        )
     elif kind == "lmdb":
         lines.append(
             f"file {_size(entry['bytes']).strip()}, on disk "

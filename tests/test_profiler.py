@@ -75,7 +75,7 @@ class TestNullProfiler:
             prof.event("ev", x=1)
             prof.add_metric("k", 1)
             prof.incr("c")
-            with prof.lmdb_call("get", 5):
+            with prof.store_call("get", 5):
                 pass
         assert prof.to_log_entries() == []
         assert prof.to_dict() == {}
@@ -102,22 +102,22 @@ class TestProfilerCore:
         # Nested stage cannot exceed its parent
         assert inner["duration_ms"] <= outer["duration_ms"] + 1.0
 
-    def test_lmdb_call_aggregates_into_root(self):
+    def test_store_call_aggregates_into_root(self):
         prof = Profiler()
         with prof.stage("step"):
-            with prof.lmdb_call("get_batch", 12):
+            with prof.store_call("get_batch", 12):
                 pass
-            with prof.lmdb_call("get_batch", 8):
+            with prof.store_call("get_batch", 8):
                 pass
-            with prof.lmdb_call("get", 1):
+            with prof.store_call("get", 1):
                 pass
         tree = prof.to_dict()
-        lmdb = tree["lmdb"]
-        assert lmdb["calls"] == 3
-        assert lmdb["total_keys"] == 21
-        assert sorted(lmdb["batch_sizes"]) == [1, 8, 12]
-        assert lmdb["by_kind"]["get_batch"]["calls"] == 2
-        assert lmdb["by_kind"]["get"]["calls"] == 1
+        store = tree["attribute_store"]
+        assert store["calls"] == 3
+        assert store["total_keys"] == 21
+        assert sorted(store["batch_sizes"]) == [1, 8, 12]
+        assert store["by_kind"]["get_batch"]["calls"] == 2
+        assert store["by_kind"]["get"]["calls"] == 1
 
     def test_to_log_entries_contains_summary(self):
         prof = Profiler()
@@ -214,14 +214,14 @@ class TestProfilerInLookup:
             assert "total_neighbors" in metrics
             assert "slow_nodes" in metrics
 
-    def test_lmdb_metrics_present_when_profile_on(self, graph, bmt):
+    def test_store_metrics_present_when_profile_on(self, graph, bmt):
         response = lookup(graph, _ONE_HOP_BOTH_PINNED, bmt=bmt, profile=True)
         tree = _profile_summary(response)
-        lmdb = tree.get("lmdb")
-        assert lmdb is not None
-        assert lmdb["calls"] >= 0  # may be zero on a fixture without LMDB
-        assert "batch_sizes" in lmdb
-        assert "by_kind" in lmdb
+        store = tree.get("attribute_store")
+        assert store is not None
+        assert store["calls"] >= 0  # may be zero on a fixture without the store
+        assert "batch_sizes" in store
+        assert "by_kind" in store
 
 
 class TestProfilerOverHTTP:

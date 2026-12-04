@@ -1,8 +1,8 @@
 """Columns of the attribute values that traversal filters read.
 
 A node or edge attribute constraint, or the ``min_information_content`` node
-filter, would otherwise read each candidate's whole record from LMDB, decode
-it, and walk its attributes list in Python.  For the attributes filters use
+filter, would otherwise read each candidate's whole record, decompress and
+decode it, and walk its attributes list in Python.  For the attributes filters use
 most, the build also writes the values out as memory-mapped arrays indexed by
 node index or forward-CSR edge position, so a whole traversal step is judged
 with a few vectorized array reads:
@@ -22,22 +22,15 @@ information_content attributes, a value that is not a plain number, a
 publication accession with a leading zero, a nested list) are listed in the
 column's ``irregular`` array, and constraints it does not cover (other
 operators, other attributes, a non-PubMed value) are not served at all.
-Either way the caller falls back to the record in LMDB, so a column only ever
+Either way the caller falls back to the stored record, so a column only ever
 changes how fast a filter runs, never what it returns.
 
 ``gandalf-build`` writes the columns, along with the node IDs and names as
 memory-mapped files (:class:`gandalf.edge_id_store.NodeIdStore`,
 :class:`~gandalf.edge_id_store.NodeNameStore`) for building responses.
-A graph built before they existed works without them, and can be given
-them without a rebuild::
-
-    python -m gandalf.attribute_columns /data/graph_mmap
 """
 
-import argparse
 from array import array
-import pickle
-import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
@@ -288,8 +281,8 @@ class PublicationColumn:
     @classmethod
     def build(cls, size: int, items: Items, attribute_id: str) -> "PublicationColumn":
         """Index the PubMed accessions of *attribute_id* from
-        ``(index, attributes)`` pairs in ascending index order (as an LMDB
-        cursor yields them), streaming: only the column itself is held."""
+        ``(index, attributes)`` pairs in ascending index order (as a store
+        yields them), streaming: only the column itself is held."""
         counts = np.zeros(size + 1, dtype=np.int64)
         found = array("I")
         irregular = []
@@ -490,23 +483,13 @@ def prefilter(
     return maybe, need_record & maybe
 
 
-def _node_items(store) -> Callable[[], Items]:
-    def items() -> Items:
-        for idx, props in store.iter_properties():
-            yield idx, props.get("attributes", [])
-
-    return items
-
-
-def edge_items_from_lmdb(lmdb_store) -> Callable[[], Items]:
-    """``(edge position, attributes)`` for every edge in an edge-attribute
-    LMDB store, read in key order."""
-    import struct
+def edge_items_from_store(attribute_store) -> Callable[[], Items]:
+    """``(edge position, attributes)`` for every edge in an edge attribute
+    store, in position order."""
 
     def items() -> Items:
-        with lmdb_store._env.begin(buffers=True) as txn:
-            for key, value in txn.cursor():
-                yield struct.unpack(">I", bytes(key))[0], orjson.loads(value)
+        for edge_idx, stored in attribute_store.items():
+            yield edge_idx, orjson.loads(stored)
 
     return items
 
@@ -517,95 +500,3 @@ def node_items_from_dict(node_properties: dict) -> Callable[[], Items]:
             yield int(idx), props.get("attributes", [])
 
     return items
-
-
-def add_to_graph(directory: Path) -> AttributeColumns:
-    """Give an already-built graph its attribute columns, without a rebuild.
-
-    Reads every node record and every edge's attributes, then writes the
-    column files, the memory-mapped node IDs and names (``NodeIdStore``,
-    ``NodeNameStore``) and their ``metadata.pkl`` entries, as ``save_mmap``
-    does for a new graph; and rewrites the node store so node attributes are
-    stored as response JSON (``rewrite_attributes_as_json``), as
-    ``NodeStore.build`` now writes them.  Running it again rewrites them.  Processes
-    serving the graph pick them up when they next load it.
-    """
-    from gandalf.edge_id_store import NodeIdStore, NodeNameStore
-    from gandalf.node_store import rewrite_attributes_as_json
-    from gandalf.lmdb_store import LMDBPropertyStore
-    from gandalf.node_store import NodeStore
-
-    directory = Path(directory)
-    with open(directory / "metadata.pkl", "rb") as f:
-        metadata = pickle.load(f)
-    num_edges = len(np.load(directory / "fwd_targets.npy", mmap_mode="r"))
-    edge_path = directory / "edge_properties.lmdb"
-    with NodeStore(directory / "node_store.lmdb", readonly=True) as node_store:
-        edge_store = LMDBPropertyStore(edge_path) if edge_path.exists() else None
-        try:
-            columns = AttributeColumns.build(
-                metadata["num_nodes"],
-                _node_items(node_store),
-                num_edges,
-                edge_items_from_lmdb(edge_store) if edge_store else None,
-            )
-        finally:
-            if edge_store is not None:
-                edge_store.close()
-    metadata.update(columns.save(directory))
-    # The node IDs, memory-mapped for building responses
-    with NodeStore(directory / "node_store.lmdb", readonly=True) as node_store:
-        node_ids = NodeIdStore.from_id_map(
-            node_store.iter_id_to_idx(), metadata["num_nodes"]
-        )
-    node_ids.save(directory)
-    metadata.update(node_ids.metadata())
-    # The node names, for dehydrated responses
-    names: list = [None] * metadata["num_nodes"]
-    with NodeStore(directory / "node_store.lmdb", readonly=True) as node_store:
-        for idx, props in node_store.iter_properties():
-            names[idx] = props.get("name")
-    node_names = NodeNameStore.from_names(names)
-    del names
-    if node_names is not None:
-        node_names.save(directory)
-        metadata.update(node_names.metadata())
-    with open(directory / "metadata.pkl", "wb") as f:
-        pickle.dump(metadata, f, protocol=pickle.HIGHEST_PROTOCOL)
-    # Node attributes as response JSON, as gandalf-build now stores them
-    rewrite_attributes_as_json(directory / "node_store.lmdb")
-    return columns
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Command line for :func:`add_to_graph`."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Bring an already-built graph up to date: add the attribute "
-            "columns and the node ID and name files, and store node "
-            "attributes as response JSON."
-        )
-    )
-    parser.add_argument("graph", type=Path, help="graph directory (gandalf-build)")
-    args = parser.parse_args(argv)
-    t0 = time.perf_counter()
-    columns = add_to_graph(args.graph)
-    for attribute_id, numeric in columns.node_numeric.items():
-        print(
-            f"{attribute_id} (nodes): {int((~np.isnan(numeric.values)).sum()):,} "
-            f"values, {len(numeric.irregular):,} irregular"
-        )
-    for attribute_id, pubs in columns.edge_publications.items():
-        print(
-            f"{attribute_id} (edges): {len(pubs.accessions):,} PubMed "
-            f"accessions, {len(pubs.irregular):,} irregular edges"
-        )
-    print(
-        f"Wrote {columns.nbytes() / 2**20:.1f} MB of columns to {args.graph} "
-        f"in {time.perf_counter() - t0:.1f}s"
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

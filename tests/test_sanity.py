@@ -3,7 +3,7 @@
 Each test picks a concrete node, selects a known predicate from the fixture
 data, and asserts that the edge properties stored in the CSR match the
 expected values from edges.jsonl.  The goal is confidence that the forward
-CSR, reverse CSR, edge property store, and LMDB cold-path all reference the
+CSR, reverse CSR, edge property store, and cold-path attribute store all reference the
 correct data for every edge — no off-by-one index bugs, no swapped source
 configs, no qualifier/publication misattribution.
 """

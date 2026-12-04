@@ -24,7 +24,7 @@ DEBUG_PATHS_TSV = settings.debug_paths_tsv
 
 
 # When path count exceeds this threshold, skip edge attribute enrichment
-# (sources, qualifiers, attributes from LMDB) and only include
+# (sources, qualifiers, attributes from the attribute store) and only include
 # predicates. This avoids expensive per-edge property lookups on large result sets.
 LARGE_RESULT_PATH_THRESHOLD = settings.large_result_threshold
 
@@ -738,7 +738,7 @@ def _node_cache_from_records(
     """
 
     # Fetch all node properties and IDs in two single-transaction batch
-    # reads (sorted for B-tree locality) instead of one LMDB lookup per
+    # reads (sorted, so a cold store is read in order) instead of one lookup per
     # node.  For result sets with hundreds of thousands of unique nodes
     # this collapses ~N transactions into 2.
     props_batch = graph.get_all_node_properties_batch(

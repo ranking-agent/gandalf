@@ -27,7 +27,7 @@ def rss_anon_kb() -> int:
     """Anonymous (private, non-file-backed) RSS in KB.
 
     Reads RssAnon from /proc/self/status on Linux -- the precise metric for
-    OOM risk, since file-backed pages (the mapped graph, LMDB, .so files)
+    OOM risk, since file-backed pages (the mapped graph, .so files)
     are reclaimable but anonymous pages are not.  Returns -1 elsewhere.
     """
     return _proc_status_kb(b"RssAnon:")

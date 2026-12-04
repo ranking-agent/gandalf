@@ -51,7 +51,7 @@ import msgpack
 
 logger = logging.getLogger(__name__)
 
-# Same conventions as gandalf.node_store / gandalf.lmdb_store.
+# Same conventions as gandalf.node_store / gandalf.attribute_store.
 _DEFAULT_READ_MAP_SIZE = 256 * 1024 * 1024 * 1024  # 256 GB virtual
 _INITIAL_WRITE_MAP_SIZE = 4 * 1024 * 1024 * 1024  # 4 GB initial; auto-resizes
 

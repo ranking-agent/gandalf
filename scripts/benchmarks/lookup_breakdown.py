@@ -9,7 +9,7 @@ For each query this reports:
   top-level statement of ``_build_response``, and every statement of its
   per-result loop, gets a wall-clock timer; fetching each group's rows is
   timed inside the loop; and the costlier helpers (``_group_rows``, the
-  LMDB prefetch, ``_full_edge`` and the edge-properties read inside it) are
+  attribute prefetch, ``_full_edge`` and the edge-properties read inside it) are
   timed and credited to the statement that called them.  The timers go into
   a copy of the function compiled from its own source, so ``lookup.py`` is
   not changed; their cost is calibrated and subtracted, and the total is
@@ -21,7 +21,7 @@ For each query this reports:
   response.
 * **Memory.**  Process RSS before, at its peak during, and after the lookup
   (needs ``psutil``, from the server extra); the path arrays; the per-result
-  group arrays; the edge data prefetched from LMDB; each part of the
+  group arrays; the edge data prefetched from the attribute store; each part of the
   response as Python objects; and how many binding objects the results hold
   against how many distinct IDs they bind.  With ``--tracemalloc``, also the
   peak of Python's own allocations and the source lines that allocated what
@@ -108,7 +108,7 @@ NAMES = (
     ("top", "_group_rows(", "group paths into results"),
     ("top", "_single_path_json(", "write results as JSON"),
     ("top", "_file_in_first_seen_order(", "merge JSON and loop results; file KG"),
-    ("top", "lmdb_store.get_json_batch(", "prefetch edge attributes"),
+    ("top", "attribute_store.get_json_batch(", "prefetch edge attributes"),
     ("top", "get_edge_ids_batch(", "edge IDs of the loop's results"),
     ("top", "node_idx_by_id = ", "index nodes by ID"),
     ("top", "pop('_edge_id'", "strip internal markers from KG edges"),
@@ -719,11 +719,11 @@ def _instrumented_run(graph, bmt, body, kwargs, build: InstrumentedBuild):
     for obj, attr, name in parts:
         if hasattr(obj, attr):
             patches.append((obj, attr, tracker.wrap(name, getattr(obj, attr))))
-    store = getattr(graph, "lmdb_store", None)
+    store = getattr(graph, "attribute_store", None)
     if store is not None:
         for attr, name in (
-            ("get_batch", "LMDB get_batch"),
-            ("get_json_batch", "LMDB get_json_batch"),
+            ("get_batch", "attribute get_batch"),
+            ("get_json_batch", "attribute get_json_batch"),
         ):
             read = getattr(store, attr)
 
@@ -1360,7 +1360,7 @@ def print_report(rec: dict, out=print, fold: float = 0.005) -> None:
     mem("  node cache tables", m["node_cache_tables"])
     prefetch = m["edge_detail_prefetch"]
     mem(
-        "  edge data read from LMDB (mostly reused in KG edges)",
+        "  edge data read from the store (mostly reused in KG edges)",
         prefetch["bytes"],
         bool(prefetch["sampled"]),
     )

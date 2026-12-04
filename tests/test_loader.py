@@ -374,8 +374,21 @@ class TestGraphMmapSaveLoad:
                     os.path.join(temp_dir, filename)
                 ), f"Missing {filename}"
 
-            # Node store LMDB should exist
-            assert os.path.isdir(os.path.join(temp_dir, "node_store.lmdb"))
+            # The compressed record stores and node IDs should exist, and
+            # nothing of the LMDB environments they replaced
+            for filename in (
+                "node_properties.bin",
+                "node_properties_offsets.npy",
+                "node_properties.dict",
+                "edge_attributes.bin",
+                "edge_attributes_offsets.npy",
+                "edge_attributes.dict",
+                "node_ids.bin",
+            ):
+                assert os.path.isfile(
+                    os.path.join(temp_dir, filename)
+                ), f"Missing {filename}"
+            assert not [name for name in os.listdir(temp_dir) if name.endswith(".lmdb")]
 
     def test_mmap_save_and_load_roundtrip(self, graph):
         """Should correctly save and load graph in mmap format."""
@@ -388,7 +401,7 @@ class TestGraphMmapSaveLoad:
             assert len(loaded_graph.fwd_targets) == len(graph.fwd_targets)
             assert loaded_graph.predicate_to_idx == graph.predicate_to_idx
 
-            # Node ID mappings should round-trip via LMDB-backed store
+            # Node ID mappings should round-trip via the mapped node IDs
             for node_id, node_idx in graph.node_id_to_idx.items():
                 assert loaded_graph.get_node_idx(node_id) == node_idx
                 assert loaded_graph.get_node_id(node_idx) == node_id

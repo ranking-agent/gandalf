@@ -7,7 +7,7 @@ edges may be missing some properties — especially in *lightweight* mode
 ``enrich_knowledge_graph()`` takes a TRAPI message **and** the backing
 ``CSRGraph`` and walks every node / edge in ``message.knowledge_graph``,
 attaching all available properties from the graph's in-memory stores and
-LMDB cold-path store.
+cold-path attribute store.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def enrich_knowledge_graph(
         * ``qualifiers``      — from the in-memory dedup store (hot path)
         * ``knowledge_level`` — from the in-memory dedup store (hot path)
         * ``agent_type``      — from the in-memory dedup store (hot path)
-        * ``attributes``      — from LMDB (cold path; includes publications)
+        * ``attributes``      — from the attribute store (cold path; includes publications)
 
     Takes the whole request or response -- the object with a ``message``, not
     the message itself -- because the ``rehydrate`` endpoint hands it the
@@ -119,7 +119,7 @@ def _enrich_edges(edges: dict[str, EdgeDict], graph: CSRGraph) -> None:
     locate it by looking up the (subject → object) adjacency list in the
     CSR and matching on predicate (and qualifiers when already present).
     """
-    # Batch-collect the forward edge indices we need to fetch from LMDB
+    # Batch-collect the forward edge indices we need to fetch from the attribute store
     # so we can do a single batch read instead of one-at-a-time.
     edge_idx_map: dict[str, int] = {}  # edge_uuid -> fwd_edge_idx
 
@@ -140,13 +140,13 @@ def _enrich_edges(edges: dict[str, EdgeDict], graph: CSRGraph) -> None:
         if fwd_idx is not None:
             edge_idx_map[edge_uuid] = fwd_idx
 
-    # Batch LMDB read for cold-path properties (attributes)
-    lmdb_results: dict[int, dict] = {}
+    # Batch read for cold-path properties (attributes)
+    attribute_results: dict[int, dict] = {}
     urls_results: dict[int, bytes] = {}
     if edge_idx_map:
         unique_indices = list(set(edge_idx_map.values()))
-        if graph.lmdb_store is not None:
-            lmdb_results = graph.lmdb_store.get_batch(unique_indices)
+        if graph.attribute_store is not None:
+            attribute_results = graph.attribute_store.get_batch(unique_indices)
         urls_store = getattr(graph, "source_urls_store", None)
         if urls_store is not None:
             urls_results = urls_store.get_json_batch(unique_indices)
@@ -185,8 +185,8 @@ def _enrich_edges(edges: dict[str, EdgeDict], graph: CSRGraph) -> None:
             edge.setdefault("knowledge_level", knowledge_level)
             edge.setdefault("agent_type", agent_type)
 
-        # Cold-path properties (LMDB)
-        detail = lmdb_results.get(fwd_idx, {})
+        # Cold-path properties (attribute store)
+        detail = attribute_results.get(fwd_idx, {})
 
         if "attributes" not in edge:
             edge["attributes"] = detail.get("attributes", [])

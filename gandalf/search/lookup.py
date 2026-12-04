@@ -20,8 +20,8 @@ from gandalf.profiler import (
     NullProfiler,
     Profiler,
     current_profiler,
-    install_lmdb_hook,
-    restore_lmdb_hook,
+    install_store_hook,
+    restore_store_hook,
     set_profiler,
 )
 from gandalf.graph import NOT_PROVIDED
@@ -119,7 +119,7 @@ def lookup(
             message (knowledge graph, auxiliary graphs) is built as usual,
             for a caller that only wants the edges.
         profile: If True, capture per-stage timings (BMT init, per-qedge
-            query, path reconstruction, response building, LMDB enrichment,
+            query, path reconstruction, response building, attribute enrichment,
             annotators) and append them to ``response["logs"]`` as TRAPI
             ``LogEntry`` dicts with ``code`` ``ProfileStage``/``ProfileSummary``.
         deadline: Optional :class:`~gandalf.trapi.Deadline` carrying the
@@ -170,18 +170,20 @@ def lookup(
     prof: Union[Profiler, NullProfiler] = (
         Profiler(root_name="lookup") if profile else NullProfiler()
     )
-    lmdb_originals = None
+    store_originals = None
 
     try:
         with set_profiler(prof):
             if profile:
-                lmdb_originals = install_lmdb_hook(getattr(graph, "lmdb_store", None))
+                store_originals = install_store_hook(
+                    getattr(graph, "attribute_store", None)
+                )
                 if (
-                    lmdb_originals is None
-                    and getattr(graph, "lmdb_store", None) is not None
+                    store_originals is None
+                    and getattr(graph, "attribute_store", None) is not None
                 ):
                     prof.add_metric(
-                        "lmdb_hook_skipped",
+                        "store_hook_skipped",
                         "another_profile_already_active",
                     )
             try:
@@ -227,8 +229,8 @@ def lookup(
             response["logs"] = logs
         return finalize_response(response, query, graph=graph)
     finally:
-        if lmdb_originals is not None:
-            restore_lmdb_hook(getattr(graph, "lmdb_store", None), lmdb_originals)
+        if store_originals is not None:
+            restore_store_hook(getattr(graph, "attribute_store", None), store_originals)
         # No handler to detach and no level to restore: query_logger is private
         # to this call and is discarded with it.
         gc_monitor.stop()
@@ -1111,13 +1113,15 @@ def _full_edge(
     edge_props: InFlightEdge
     if type(detail) is bytes:
         edge_props = graph.get_edge_properties_by_index(
-            fwd_eidx, lmdb_detail=_NO_DETAIL
+            fwd_eidx, attribute_detail=_NO_DETAIL
         )
         # Where merging the parsed detail would have put it, so the key
         # order of the served Edge is the same either way.
         edge_props["attributes"] = detail
     else:
-        edge_props = graph.get_edge_properties_by_index(fwd_eidx, lmdb_detail=detail)
+        edge_props = graph.get_edge_properties_by_index(
+            fwd_eidx, attribute_detail=detail
+        )
     if record_urls is not None:
         edge_props["sources"] = with_source_record_urls(
             edge_props["sources"], orjson.loads(record_urls)
@@ -1366,7 +1370,7 @@ def _build_response(
     )
 
     # Prefetch cold-path edge data in bulk.  The per-group loop below builds
-    # edge dicts only for unique edges, but previously hit LMDB once per edge
+    # edge dicts only for unique edges, but previously read the attribute store once per edge
     # (a fresh transaction + msgpack unpack each).  Collect every forward edge
     # index up front and issue a single sorted batch read, then look the
     # detail up in-memory inside the loop.  Edge attributes are only needed
@@ -1387,11 +1391,11 @@ def _build_response(
         query_edges = query_edges[query_edges >= 0]
         if len(query_edges) and not lightweight:
             unique_eidx = query_edges.tolist()
-            if graph.lmdb_store is not None:
+            if graph.attribute_store is not None:
                 if attributes_as_json:
-                    edge_detail_map = graph.lmdb_store.get_json_batch(unique_eidx)
+                    edge_detail_map = graph.attribute_store.get_json_batch(unique_eidx)
                 else:
-                    edge_detail_map = graph.lmdb_store.get_batch(unique_eidx)
+                    edge_detail_map = graph.attribute_store.get_batch(unique_eidx)
             urls_store = getattr(graph, "source_urls_store", None)
             if urls_store is not None:
                 edge_urls_map = urls_store.get_json_batch(unique_eidx)

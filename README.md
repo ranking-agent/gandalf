@@ -74,74 +74,26 @@ graph = build_graph_from_jsonl(
 graph.save_mmap("data/processed/gandalf_mmap")
 ```
 
-> **Upgrading to TRAPI 2.0 requires a rebuild.** Some of what 2.0 mandates is
-> baked into the serialized graph, so a graph built by an earlier version
-> cannot serve a conformant response. `CSRGraph.load_mmap` refuses such a
-> graph outright with a `GraphFormatError` naming the rebuild, rather than
-> starting up and serving edges with no `knowledge_level` / `agent_type`.
+> **A graph is served only by the gandalf version that matches its format.**
+> A saved graph records its layout as `graph_format` in `metadata.pkl`, and
+> `CSRGraph.load_mmap` refuses any other with a `GraphFormatError` naming the
+> rebuild, rather than starting up on files it would misread. There is no
+> in-place upgrade: rebuild from the source data with `gandalf-build`.
 >
-> Baked in at build time (a rebuild is the only way to change these):
+> Format 1 (this version) stores edge attributes, per-edge
+> `source_record_urls` and node properties as compressed records
+> (`edge_attributes.*`, `edge_source_urls.*`, `node_properties.*`; see
+> `gandalf/record_store.py`) where earlier versions used LMDB environments,
+> and looks node IDs up in `node_ids.bin`. On the Translator graph that takes
+> the saved graph from about 26 GB to about 7 GB, small enough to keep
+> wholly in memory on every node that serves it; responses are unchanged.
+>
+> Also baked in at build time (a rebuild is the only way to change these):
 > `knowledge_level` / `agent_type` on every edge, `Node.name` omitted when
 > unknown, `Node.categories` defaulted to `biolink:NamedThing`,
-> `RetrievalSource.upstream_resource_ids` omitted when empty, and the
-> persisted `meta_kg.json` / `sri_testing_data.json`.
->
-> **Graphs built before edge attributes were stored as JSON also need a
-> rebuild.** Each edge's attributes are now stored as the JSON array a response
-> carries, so the server can copy them into a response without decoding them;
-> `load_mmap` refuses a graph that still stores them as msgpack.
->
-> **So do graphs that store their edge IDs in LMDB.** Edge IDs are now a
-> memory-mapped blob of their JSON (`edge_ids.bin` + `edge_id_offsets.npy`),
-> shared by every worker, and `load_mmap` refuses a graph with
-> `edge_ids.lmdb` instead. The same rebuild also sorts each edge's
-> qualifiers by type, so their order no longer varies from build to build.
->
-> Everything else 2.0 changed is computed per query and takes effect on
-> deploy: binding shapes, `QEdge.constraints`, the `parameters` object and its
-> timeout, the response envelope, and the remaining null / empty-container
-> rules.
-
-> **Rebuild to shrink memory if your edges carry `source_record_urls`.**
-> A record URL is unique to its edge, and a graph built before this release
-> kept it inside the interned source lists, making one list per edge: 2.8 GB
-> of private memory in every process on the Translator graph.  The loader
-> now stores the URLs per edge in `edge_source_urls.lmdb` and full
-> responses are unchanged.  An old graph still loads and serves correctly;
-> the load warns when its source pool is oversized.
-
-> **Rebuild to filter by category faster.**  `gandalf-build` now also writes
-> `node_category_sets.npy`, a small memory-mapped index of each node's
-> categories, so a query node's `categories` are checked without reading
-> every candidate node's record.  An old graph still loads and answers the
-> same; it just keeps checking them the slower way.  To give an existing
-> graph the index without rebuilding it (it reads the node store once):
->
-> ```bash
-> python -m gandalf.node_categories data/processed/gandalf_mmap
-> ```
-
-> **Rebuild to filter on attributes faster.**  `gandalf-build` now also
-> writes memory-mapped columns of the attribute values filters read most --
-> each node's `information_content` and each edge's PubMed
-> `publications` -- plus the node IDs and names as memory-mapped files,
-> so a dehydrated response reads no node records at all -- and stores node
-> attributes as the JSON a response carries, so a full response passes them
-> through without decoding them.  Node and
-> edge attribute constraints on them, and `min_information_content`, no
-> longer read and decode every candidate's record; answers are unchanged.
-> An old graph still loads and answers the same, the slower way.  To add
-> them without rebuilding (it reads the node store and every edge's
-> attributes once):
->
-> ```bash
-> python -m gandalf.attribute_columns data/processed/gandalf_mmap
-> ```
->
-> That command also rewrites the node store into the new form.  **Deploy
-> this version before upgrading or rebuilding a graph**: an older gandalf
-> cannot read the new node store (node attribute filters would break), so
-> keep a copy of the old graph if you may need to roll back.
+> `RetrievalSource.upstream_resource_ids` omitted when empty, the order of
+> each edge's qualifiers, and the persisted `meta_kg.json` /
+> `sri_testing_data.json`.
 
 ### Annotating nodes at build time
 
@@ -457,7 +409,7 @@ The server is configured via environment variables (prefixed with `GANDALF_`):
 |----------|---------|-------------|
 | `GANDALF_GRAPH_PATH` | `/data/graph` | Path to the mmap graph directory |
 | `GANDALF_GRAPH_FORMAT` | `auto` | Graph format (`auto` or `mmap`) |
-| `GANDALF_LOAD_MMAPS_INTO_MEMORY` | `false` | Load memory-mapped arrays fully into RAM |
+| `GANDALF_LOAD_MMAPS_INTO_MEMORY` | `false` | Copy the graph's arrays and record stores into each process's own memory instead of mapping them. Mapped (the default), every process on a machine shares one copy in the page cache |
 | `GANDALF_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `GANDALF_LOG_FORMAT` | `text` | Log format (`text` for human-readable, `json` for structured) |
 | `GANDALF_CORS_ORIGINS` | `*` | Comma-separated list of allowed CORS origins |
@@ -599,7 +551,7 @@ client that accepts zstd).  An `/asyncquery` returns immediately and the
 worker POSTs the result to the callback itself.
 
 **What a worker costs in memory.**  The graph is memory-mapped, so opening
-it costs a worker no private memory at all: its arrays and LMDB stores live
+it costs a worker no private memory at all: its arrays and record stores live
 in the page cache, shared by every process on the node that maps the same
 files.  A worker's private memory is a ~100 MB Python baseline plus whatever
 the *last large query* left behind: building a response allocates
@@ -611,17 +563,14 @@ behind, 200 MB after the trim, in 10 ms), and the API does the same before
 each query.  Size a worker for one query's peak, not for the graph.
 
 A worker that is large *before its first query* is loading something it
-should not (the one case seen so far: a graph built before
-`source_record_urls` were stored off the hot path, 2.8 GB of interned
-source lists; a rebuild fixes it).  Every load logs where its private memory went, stage by
+should not.  Every load logs where its private memory went, stage by
 stage (`Private memory taken by the load: +N MB (...)`), and the status
-page shows each worker's memory at start; the usual culprits are a graph
-in a legacy format (`source_record_urls` kept in the interned source
-lists, node data in `metadata.pkl` instead of `node_store.lmdb`, a missing
-`rev_to_fwd.npy`), each of which the load warns about and a rebuild with
-`gandalf-build` fixes, and the metadata JSONs, which only the API needs and
-a worker no longer loads.  A graph whose edge IDs predate the memory-mapped
-blob is refused outright with the same rebuild message.
+page shows each worker's memory at start; the usual culprits are an
+oversized pool of interned source lists (something unique to each edge
+left in its sources, which the load warns about), the metadata JSONs,
+which only the API needs and a worker does not load, and
+`GANDALF_LOAD_MMAPS_INTO_MEMORY`, which gives every process its own copy
+of the graph instead of the shared mapping.
 
 **One query at a time, by design.**  A query is single-threaded Python, so
 a worker uses one core and a second CPU would go unused; concurrent queries
