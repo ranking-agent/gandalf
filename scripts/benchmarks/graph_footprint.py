@@ -197,7 +197,9 @@ def describe_lmdb(path: Path) -> dict:
     out: dict = {
         "kind": "lmdb",
         "bytes": data.stat().st_size,
-        "allocated_bytes": data.stat().st_blocks * 512,
+        # Windows has no block count; the file's size stands in for it.
+        "allocated_bytes": getattr(data.stat(), "st_blocks", 0) * 512
+        or data.stat().st_size,
         "databases": {},
         "options": [],
     }
