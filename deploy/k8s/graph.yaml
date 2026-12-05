@@ -1,0 +1,110 @@
+# The graph, on every node that runs Gandalf.
+#
+# A built graph is a few GB of files (about 6.5 GB for the Translator
+# graph).  Instead of a shared network volume, each node keeps its own copy
+# on local disk: this DaemonSet downloads it from S3 once per node, reads it
+# into the page cache, and then idles.  The API and worker pods mount the
+# same directory read-only (hostPath) and memory-map the files, so every
+# pod on a node shares the one copy in that node's memory and no query
+# waits on the network.
+#
+# Releasing a new graph: upload it under a new version prefix, change
+# GRAPH_VERSION below, apply, and once the DaemonSet is ready on every node
+# restart the two Deployments (kubectl rollout restart).  Old versions stay
+# on the node until its disk is replaced; remove them by hand if nodes are
+# long-lived (see the README).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gandalf-graph
+  labels: {app: gandalf, tier: graph}
+data:
+  # s3://<bucket>/<prefix>; the graph's files are under <prefix>/<version>/.
+  GRAPH_S3_URI: s3://example-bucket/gandalf/graphs
+  # The directory name, here and on the nodes.  Never reuse one for a
+  # different build: a node that already has it will not download again.
+  GRAPH_VERSION: "2026-12-04"
+---
+# Give this account read access to the bucket: on EKS, an IAM role with
+# s3:GetObject and s3:ListBucket on it, bound here (IRSA) or through an EKS
+# Pod Identity association.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gandalf-graph
+  labels: {app: gandalf, tier: graph}
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/gandalf-graph-read
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: gandalf-graph
+  labels: {app: gandalf, tier: graph}
+spec:
+  selector:
+    matchLabels: {app: gandalf, tier: graph}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: "100%"}   # nodes download side by side
+  template:
+    metadata:
+      labels: {app: gandalf, tier: graph}
+    spec:
+      serviceAccountName: gandalf-graph
+      # To keep Gandalf to some nodes, select them here and in api.yaml and
+      # worker.yaml alike: a pod on a node without this DaemonSet waits for
+      # a graph that never arrives.
+      # nodeSelector: {workload: gandalf}
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: graph
+          image: amazon/aws-cli:2.22.35
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              dir="/graphs/$GRAPH_VERSION"
+              if [ ! -f "$dir.ready" ]; then
+                # Into a scratch directory first, so a download cut short
+                # is never taken for a graph.
+                rm -rf "$dir.partial"
+                aws s3 sync --only-show-errors \
+                  "$GRAPH_S3_URI/$GRAPH_VERSION" "$dir.partial"
+                test -f "$dir.partial/metadata.pkl"
+                rm -rf "$dir"
+                mv "$dir.partial" "$dir"
+              fi
+              # Read every file once, so the whole graph is in the page
+              # cache before the first query asks for any of it.
+              find "$dir" -type f -exec cat {} + > /dev/null
+              # The API and worker pods wait for this file.
+              touch "$dir.ready"
+              echo "graph $GRAPH_VERSION ready: $(du -sh "$dir" | cut -f1)"
+              trap 'exit 0' TERM
+              while true; do sleep 3600 & wait $!; done
+          envFrom:
+            - configMapRef: {name: gandalf-graph}
+          volumeMounts:
+            - {name: graphs, mountPath: /graphs}
+          resources:
+            # The memory request is what reserves room on the node for the
+            # graph's page cache: the scheduler then leaves that much out
+            # of what it offers other pods.  This container read the files
+            # first, so their cached pages are counted against it, not
+            # against the workers that map them later.  Keep the limit
+            # above the graph's size on disk, or the kernel drops pages of
+            # the graph to stay under it.
+            requests: {cpu: 50m, memory: 7Gi}
+            limits: {memory: 8Gi}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "test -f /graphs/$GRAPH_VERSION.ready"]
+            periodSeconds: 10
+      volumes:
+        - name: graphs
+          hostPath:
+            # On the node's own disk; allow about 7 GB per graph version
+            # on top of what the node otherwise needs.
+            path: /var/lib/gandalf/graphs
+            type: DirectoryOrCreate

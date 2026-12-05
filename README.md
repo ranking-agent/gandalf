@@ -606,8 +606,9 @@ What the queue gives, beyond "more workers":
   queue is answered with a `Timeout` response without being run.
 - **One scaling signal.**  The stream's lag (jobs no worker has taken) is
   what [KEDA](https://keda.sh)'s `redis-streams` scaler reads.
-  `deploy/k8s/` has reference manifests for the API and worker Deployments
-  and the `ScaledObject`, with sizing notes.
+  `deploy/k8s/` has reference manifests for the API and worker Deployments,
+  the `ScaledObject`, and the DaemonSet that keeps the graph on each node's
+  own disk and in its memory, with sizing notes.
 
 Metrics are on `/metrics` of the API (aggregated across gunicorn workers via
 `PROMETHEUS_MULTIPROC_DIR`, which the Docker image sets) and on port 9100 of

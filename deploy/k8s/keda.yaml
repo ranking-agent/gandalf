@@ -10,11 +10,12 @@ spec:
   # Never zero: the first query after an idle spell would otherwise wait for
   # a pod to schedule and open the graph, and Translator callers time out.
   minReplicaCount: 1
-  # Bounded by cluster memory: each worker needs its full limit.
+  # Bounded by the cluster's CPUs: a worker uses one, and its memory is
+  # small beside it (see "What to size" in the README).
   maxReplicaCount: 8
   pollingInterval: 15
   # How long a worker stays after the lag drops.  A new worker is cheap
-  # (the graph is on the shared volume), so this can be short.
+  # (the graph is already in its node's memory), so this can be short.
   cooldownPeriod: 300
   advanced:
     horizontalPodAutoscalerConfig:

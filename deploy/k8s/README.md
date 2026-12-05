@@ -18,22 +18,75 @@ matter are called out inline.
 |---|---|
 | `api.yaml` | The HTTP tier: validates requests, enqueues jobs, waits for `/query` results, serves the light endpoints. Two replicas; scale on CPU or request rate if ever needed. |
 | `worker.yaml` | The query executors: one job at a time each, graph mounted read-only, Prometheus on port 9100. No Service; nothing calls a worker. |
+| `graph.yaml` | The graph on every node: a DaemonSet that downloads it from S3 to the node's disk and reads it into memory, the ConfigMap naming the version, and the ServiceAccount that reads the bucket. |
 | `redis.yaml` | The Redis the queue lives in: append-only file on a volume, `noeviction`, `maxmemory` under the container limit. Use it, or a managed Redis set up the same way; Gandalf alerts (`redis_unsafe`) if it is not. |
 | `keda.yaml` | The `ScaledObject` that adds workers when the stream's lag (jobs not yet taken by any worker) grows. |
 
 Both tiers run the same image; the worker overrides the command with
 `python -m gandalf.worker`.
 
+## The graph on each node
+
+A built graph is small enough to hold in memory (about 6.5 GB for the
+Translator graph), so nothing reads it over the network at query time:
+
+1. Upload the directory `gandalf-build` wrote to
+   `s3://<bucket>/<prefix>/<version>/` and name the bucket, prefix and
+   version in the `gandalf-graph` ConfigMap (`graph.yaml`).
+2. The DaemonSet's pod on each node downloads that version to
+   `/var/lib/gandalf/graphs/<version>` on the node's own disk, reads every
+   file once so it is all in the node's page cache, and writes
+   `<version>.ready` beside it.  A node that already has the version skips
+   the download.
+3. The API and worker pods mount `/var/lib/gandalf/graphs` read-only, wait
+   in an init container for `<version>.ready`, and memory-map the files.
+   Pods on a node map the same files, so there is one copy of the graph in
+   that node's memory however many workers it runs.
+
+The DaemonSet's memory request is what keeps that memory free: the
+scheduler subtracts it from what the node offers other pods.  Set the
+request a little above the graph's size on disk and the limit above that.
+
+The pod needs read access to the bucket (`s3:GetObject`, `s3:ListBucket`):
+bind an IAM role to the `gandalf-graph` ServiceAccount.  The node's disk
+needs about 7 GB per version kept.
+
+**A new graph.**  Upload it under a new version, change `GRAPH_VERSION`,
+apply, wait for the DaemonSet to be ready everywhere
+(`kubectl rollout status daemonset/gandalf-graph`), then
+`kubectl rollout restart deployment/gandalf-api deployment/gandalf-worker`.
+The old version stays on each node, so pods still running it are
+unaffected; a new node only ever downloads the current one.  On long-lived
+nodes remove old versions once nothing runs them (delete the directory and
+its `.ready` file under `/var/lib/gandalf/graphs`).
+
 ## What to size
 
+- **A node.**  Gandalf's pods on one node are the graph (once), and then
+  workers until the CPUs run out.  For a 16-CPU, 64 GB node:
+
+  | | CPU | memory |
+  |---|---|---|
+  | system and kubelet reserve | ~1 | ~4 GB |
+  | graph (DaemonSet request) | 0.05 | 7 GB |
+  | 14 workers at 1 CPU, 3 GB requested | 14 | 42 GB |
+  | left for the API pods, Redis or bursts | ~1 | ~11 GB |
+
+  CPUs run out first, so the spare memory is best given to the workers'
+  limit: 14 workers at the 4 GB limit is 56 GB, which with the graph still
+  fits only because they do not all peak together.  If yours do, lower the
+  limit or run fewer workers.
 - **Worker memory.** A worker runs one query at a time, so its limit is one
-  query's peak anonymous RSS (around 11 GB on the largest Translator
-  queries) plus page-cache headroom for the mapped graph.  The graph itself
-  costs no private memory (it is memory-mapped and shared across the pods on
-  a node); what a worker keeps between queries is retained heap, which it
-  returns to the OS after each job (`GANDALF_HEAP_TRIM_THRESHOLD_MB`).  The
-  cgroup charges mapped file pages to the pod; too tight a limit thrashes
-  the mapping before it OOM-kills.
+  query's peak private memory plus about 100 MB at rest.  The graph costs
+  it nothing: the files are memory-mapped and their pages belong to the
+  node's page cache, reserved by the DaemonSet.  The manifests assume a
+  query stays under 3 GB (`GANDALF_QUERY_MEMORY_LIMIT_MB`, with a 4 GB
+  container limit); a query that would pass it is answered `QueryTooLarge`
+  and the worker lives on.  Check the assumption against
+  `gandalf_process_rss_anon_bytes` on your own traffic and raise both
+  figures together if large queries are being refused.  What a worker keeps
+  between queries is retained heap, which it returns to the OS after each
+  job (`GANDALF_HEAP_TRIM_THRESHOLD_MB`).
 - **CPU.** One per worker.  A query is single-threaded Python, so a second
   core goes unused; more throughput is more workers, not bigger ones.
 - **`terminationGracePeriodSeconds`** on the worker must cover one query:
@@ -49,9 +102,10 @@ Both tiers run the same image; the worker overrides the command with
   until the API collects them (seconds, normally; `result_ttl_seconds` at
   most).  Size Redis for a few in-flight results, compressed.  Async
   results never enter Redis.
-- **Graph delivery.** The worker pods mount the graph from the shared
-  read-only volume the loader writes, so a new worker is ready in seconds
-  and pods on one node share the page cache for the mapped files.
+- **A new worker** on a node that already has the graph is ready in
+  seconds: it maps files that are already in memory.  On a new node it
+  waits for the download first, a minute or two from S3 in the same
+  region.
 
 ## Watching it
 
@@ -80,8 +134,8 @@ KEDA's `redis-streams` scaler reads the consumer group's lag
 With one job per worker, a lag of 1 means a query is waiting for a worker
 that does not exist, so the threshold (`lagCount`) is 1 and KEDA adds a
 worker per waiting job up to `maxReplicaCount`.  `cooldownPeriod` keeps
-workers around after a burst; a new worker costs a graph open, not a
-download, so it can be short.
+workers around after a burst; a new worker on a node that has
+the graph costs a graph open, not a download, so it can be short.
 
 The same numbers are on the API's `/metrics` as `gandalf_queue_lag` and
 `gandalf_queue_pending`, with the worker's `gandalf_jobs_total`,

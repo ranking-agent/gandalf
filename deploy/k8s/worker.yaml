@@ -21,6 +21,20 @@ spec:
       # SIGTERM makes the worker finish its current job first; this must
       # cover one query.  Match it to GANDALF_QUERY_TIMEOUT if you set one.
       terminationGracePeriodSeconds: 1800
+      initContainers:
+        # The graph DaemonSet (graph.yaml) marks a version ready once it
+        # is on this node's disk and in its page cache.
+        - name: wait-for-graph
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - until [ -f "/data/graphs/$GRAPH_VERSION.ready" ]; do sleep 5; done
+          env:
+            - name: GRAPH_VERSION
+              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_VERSION}}
+          volumeMounts:
+            - {name: graph, mountPath: /data/graphs, readOnly: true}
       containers:
         - name: worker
           image: ghcr.io/ranking-agent/gandalf:2.2.0
@@ -28,7 +42,9 @@ spec:
           ports:
             - {name: metrics, containerPort: 9100}
           env:
-            - {name: GANDALF_GRAPH_PATH, value: /data/graph}
+            - name: GRAPH_VERSION
+              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_VERSION}}
+            - {name: GANDALF_GRAPH_PATH, value: /data/graphs/$(GRAPH_VERSION)}
             - {name: GANDALF_LOG_FORMAT, value: json}
             - {name: GANDALF_QUEUE_URL, value: redis://redis:6379/0}
             # Alerts to Slack (optional).  The API's monitor sends the
@@ -49,25 +65,32 @@ spec:
             - {name: GANDALF_WORKER_MAX_JOBS, value: "2000"}
             - {name: GANDALF_WORKER_METRICS_PORT, value: "9100"}
             # Refuse a query that takes the process past this (answered
-            # QueryTooLarge; the worker lives on) well before the 16Gi
+            # QueryTooLarge; the worker lives on) well before the 4Gi
             # limit below would kill the pod and hand the query to another.
-            - {name: GANDALF_QUERY_MEMORY_LIMIT_MB, value: "8192"}
+            # Keep it about 1Gi under that limit.
+            - {name: GANDALF_QUERY_MEMORY_LIMIT_MB, value: "3072"}
             # Its spans join the API's traces as their own service; see
             # "Tracing a queued query" in the README.
             - {name: GANDALF_OTEL_SERVICE_NAME, value: gandalf-worker}
           volumeMounts:
-            - {name: graph, mountPath: /data/graph, readOnly: true}
+            - {name: graph, mountPath: /data/graphs, readOnly: true}
           resources:
-            requests: {cpu: "1", memory: 12Gi}
-            # One query's peak anonymous RSS plus page-cache headroom for
-            # the mapped graph.  A query is single-threaded Python, so one
-            # CPU is what it can use.
-            limits: {cpu: "2", memory: 16Gi}
+            # A worker's memory is its own only: about 100 MB at rest
+            # plus one query's peak.  The mapped graph is the node's page
+            # cache, reserved by the DaemonSet in graph.yaml, and is not
+            # counted here.  A query is single-threaded Python, so one CPU
+            # is what it can use and CPUs are what limit workers per node;
+            # these figures fit 14 workers on a 16-CPU, 64 GB node (see
+            # the README).  Raise both if queries are refused as
+            # QueryTooLarge.
+            requests: {cpu: "1", memory: 3Gi}
+            limits: {cpu: "2", memory: 4Gi}
           startupProbe:
             # The heartbeat file appears once the graph is open and the
-            # loop has started, which takes minutes on a full graph.  Allow
-            # up to 15; the liveness probe waits for this one, so a slow
-            # start is not killed for a heartbeat that does not exist yet.
+            # loop has started: seconds when the graph is already in the
+            # node's page cache.  Allow up to 15 minutes all the same; the
+            # liveness probe waits for this one, so a slow start is not
+            # killed for a heartbeat that does not exist yet.
             exec:
               command: ["test", "-f", "/tmp/gandalf-worker-heartbeat"]
             periodSeconds: 10
@@ -91,7 +114,10 @@ spec:
             periodSeconds: 30
             failureThreshold: 3
       volumes:
+        # The node's own copy of the graph, put there by the DaemonSet in
+        # graph.yaml.  Every pod on the node maps the same files, so they
+        # share one copy in the node's page cache.
         - name: graph
-          persistentVolumeClaim:
-            claimName: gandalf-graph
-            readOnly: true
+          hostPath:
+            path: /var/lib/gandalf/graphs
+            type: Directory

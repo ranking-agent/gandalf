@@ -18,13 +18,29 @@ spec:
         prometheus.io/port: "6429"
         prometheus.io/path: /metrics
     spec:
+      initContainers:
+        # The graph DaemonSet (graph.yaml) marks a version ready once it
+        # is on this node's disk and in its page cache.
+        - name: wait-for-graph
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - until [ -f "/data/graphs/$GRAPH_VERSION.ready" ]; do sleep 5; done
+          env:
+            - name: GRAPH_VERSION
+              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_VERSION}}
+          volumeMounts:
+            - {name: graph, mountPath: /data/graphs, readOnly: true}
       containers:
         - name: gandalf
           image: ghcr.io/ranking-agent/gandalf:2.2.0
           ports:
             - {name: http, containerPort: 6429}
           env:
-            - {name: GANDALF_GRAPH_PATH, value: /data/graph}
+            - name: GRAPH_VERSION
+              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_VERSION}}
+            - {name: GANDALF_GRAPH_PATH, value: /data/graphs/$(GRAPH_VERSION)}
             - {name: GANDALF_LOG_FORMAT, value: json}
             - {name: GANDALF_QUEUE_URL, value: redis://redis:6379/0}
             # Alerts to Slack (optional).  The API's monitor sends the
@@ -43,7 +59,7 @@ spec:
             # Aggregates Prometheus metrics across the gunicorn workers.
             - {name: PROMETHEUS_MULTIPROC_DIR, value: /tmp/prometheus}
           volumeMounts:
-            - {name: graph, mountPath: /data/graph, readOnly: true}
+            - {name: graph, mountPath: /data/graphs, readOnly: true}
           resources:
             requests: {cpu: "500m", memory: 2Gi}
             # The API holds a compressed /query result in memory while it
@@ -52,7 +68,7 @@ spec:
           startupProbe:
             # gunicorn opens the port only once the graph is open and the
             # Biolink model fetched (preload_app), so nothing answers until
-            # then: a full graph takes minutes.  Allow up to 15 minutes;
+            # then.  Allow up to 15 minutes;
             # the liveness and readiness probes wait for this one, so a
             # slow start is not killed.
             httpGet: {path: /health, port: http}
@@ -75,10 +91,13 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 6
       volumes:
+        # The node's own copy of the graph, put there by the DaemonSet in
+        # graph.yaml.  Every pod on the node maps the same files, so they
+        # share one copy in the node's page cache.
         - name: graph
-          persistentVolumeClaim:
-            claimName: gandalf-graph   # the read-only claim the loader fills
-            readOnly: true
+          hostPath:
+            path: /var/lib/gandalf/graphs
+            type: Directory
 ---
 apiVersion: v1
 kind: Service
