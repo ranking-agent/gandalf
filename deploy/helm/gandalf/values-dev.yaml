@@ -28,6 +28,7 @@ app:
         memory: "5Gi"
     sharedData:
       mountPath: /data
+      graphDir: gandalf_mmap_v1.0.2_v2.2.1
     autoscaling:
       enabled: false
       replicaCount: 1

@@ -60,6 +60,7 @@ app:
         memory: "5Gi"
     sharedData:
       mountPath: ""
+      graphDir: ""
     autoscaling:
       enabled: false
       replicaCount: 1
@@ -91,10 +92,10 @@ app:
           memory: "6Gi"
           ephemeral-storage: "6Gi"
     persistentVolume:
-      accessModes: 
+      accessModes:
         - ReadWriteMany
       size: "40Gi"
-  
+
   gandalf_worker:
     autoscaling:
       enabled: false

@@ -60,6 +60,13 @@ gandalf worker rolls when `app.gandalf.loader.sources` changes.
 {{- end -}}
 
 {{/*
+Where the graph is on the shared volume.
+*/}}
+{{- define "gandalf.graphPath" -}}
+{{- printf "%s/%s" .Values.app.gandalf.sharedData.mountPath .Values.app.gandalf.sharedData.graphDir -}}
+{{- end -}}
+
+{{/*
 host:port of the Redis queue's Service.
 */}}
 {{- define "gandalf.queueAddress" -}}
