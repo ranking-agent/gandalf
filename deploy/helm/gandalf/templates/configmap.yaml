@@ -7,7 +7,7 @@ data:
   GANDALF_WEB_PORT: "{{ .Values.app.gandalf.service.port }}"
   GRAPH_DB: "{{ .Values.graph.backend }}"
   GRAPH_QUERY_TIMEOUT: "{{ .Values.app.GRAPH_QUERY_TIMEOUT }}"
-  GANDALF_QUEUE_URL: "redis://gandalf-queue:6379/0"
+  GANDALF_QUEUE_URL: "redis://{{ include "gandalf.queueAddress" . }}/0"
 
   GANDALF_SLACK_WEBHOOK_URL: "{{ .Values.app.gandalf.slack_webhook_url }}"
   GANDALF_SLACK_ENVIRONMENT: "{{ .Values.x_trapi.maturity.value }}"

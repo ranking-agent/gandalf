@@ -31,7 +31,7 @@ spec:
   triggers:
     - type: redis-streams
       metadata:
-        address: gandalf-queue:6379
+        address: {{ include "gandalf.queueAddress" . }}
         stream: gandalf:jobs
         consumerGroup: gandalf-workers
         # One job per worker: a lag of 1 is a query with nobody to run it.

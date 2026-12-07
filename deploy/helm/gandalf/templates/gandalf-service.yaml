@@ -28,5 +28,5 @@ spec:
     service-type: redis
   ports:
     - name: redis
-      port: 6379
+      port: {{ .Values.gandalf_queue.service.port }}
       targetPort: 6379

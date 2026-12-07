@@ -58,3 +58,10 @@ gandalf worker rolls when `app.gandalf.loader.sources` changes.
 {{- define "gandalf.sourcesHash" -}}
 {{- join "," .Values.app.gandalf.loader.sources | sha256sum | trunc 12 -}}
 {{- end -}}
+
+{{/*
+host:port of the Redis queue's Service.
+*/}}
+{{- define "gandalf.queueAddress" -}}
+{{- printf "%s-queue:%d" (include "gandalf.fullname" .) (.Values.gandalf_queue.service.port | int) -}}
+{{- end -}}
