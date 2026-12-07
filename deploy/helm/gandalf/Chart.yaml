@@ -12,7 +12,7 @@ sources:
 # The chart's own version.  Published versions are never replaced, so bump
 # this with every change to the chart (.github/workflows/helm-chart.yml publishes
 # a version once and skips one that already exists).
-version: 0.1.0
+version: 0.2.0
 
 # The GANDALF release this chart version was written against.  Deployments
 # set the image tag explicitly in their values.
