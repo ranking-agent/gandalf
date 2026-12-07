@@ -93,13 +93,19 @@ spec:
             - name: {{ include "gandalf.fullname" . }}-data
               mountPath: {{ .Values.app.gandalf.sharedData.mountPath }}
               readOnly: true
+          startupProbe:
+            # gunicorn opens the port only once the graph is open and the
+            # Biolink model fetched.  Allow up to 15 minutes; the other
+            # probes wait for this one, so a slow start is not killed.
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 90
           readinessProbe:
             httpGet: {path: /ready, port: http}
             periodSeconds: 10
             failureThreshold: 3
           livenessProbe:
             httpGet: {path: /health, port: http}
-            initialDelaySeconds: 30
             periodSeconds: 20
             timeoutSeconds: 10
             failureThreshold: 6

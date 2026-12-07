@@ -26,7 +26,8 @@ spec:
         # re-run the init container and open the freshly-loaded data.
         checksum/gandalf-sources: {{ include "gandalf.sourcesHash" . }}
         prometheus.io/scrape: "true"
-        prometheus.io/port: "6429"
+        # The worker's own metrics server (GANDALF_WORKER_METRICS_PORT)
+        prometheus.io/port: "9100"
         prometheus.io/path: /metrics
     spec:
       {{- with .Values.securityContext }}
@@ -83,6 +84,14 @@ spec:
           args:
             - "-m"
             - "gandalf.worker"
+          env:
+            - name: GANDALF_QUERY_MEMORY_LIMIT_MB
+              value: {{ .Values.app.gandalf_worker.query_memory_limit_mb | int64 | quote }}
+            {{- if .Values.app.otel.enabled }}
+            # Its spans join the API's traces as their own service.
+            - name: GANDALF_OTEL_SERVICE_NAME
+              value: "{{ .Release.Name }}-worker"
+            {{- end }}
           ports:
             - {name: metrics, containerPort: 9100}
           {{- if .Values.app.gandalf_worker.resources }}
@@ -93,6 +102,15 @@ spec:
             - name: {{ include "gandalf.fullname" . }}-data
               mountPath: {{ .Values.app.gandalf.sharedData.mountPath }}
               readOnly: true
+          startupProbe:
+            # The heartbeat file appears once the graph is open and the
+            # loop has started.  Allow up to 15 minutes; the liveness probe
+            # waits for this one, so a slow start (a graph not yet in the
+            # node's memory) is not killed.
+            exec:
+              command: ["test", "-f", "/tmp/gandalf-worker-heartbeat"]
+            periodSeconds: 10
+            failureThreshold: 90
           readinessProbe:
             exec:
               command: ["test", "-f", "/tmp/gandalf-worker-heartbeat"]
@@ -103,7 +121,6 @@ spec:
                 - sh
                 - -c
                 - test $(( $(date +%s) - $(stat -c %Y /tmp/gandalf-worker-heartbeat) )) -lt 120
-            initialDelaySeconds: 60
             periodSeconds: 30
             failureThreshold: 3
       volumes:

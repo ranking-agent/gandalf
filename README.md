@@ -606,9 +606,9 @@ What the queue gives, beyond "more workers":
   queue is answered with a `Timeout` response without being run.
 - **One scaling signal.**  The stream's lag (jobs no worker has taken) is
   what [KEDA](https://keda.sh)'s `redis-streams` scaler reads.
-  `deploy/k8s/` has reference manifests for the API and worker Deployments,
-  the `ScaledObject`, and the DaemonSet that keeps the graph on each node's
-  own disk and in its memory, with sizing notes.
+  The Helm chart in `deploy/helm/gandalf` deploys the API, the workers,
+  Redis and the `ScaledObject`, and can keep the graph on each node's own
+  disk and in its memory; its Readme has the sizing notes.
 
 Metrics are on `/metrics` of the API (aggregated across gunicorn workers via
 `PROMETHEUS_MULTIPROC_DIR`, which the Docker image sets) and on port 9100 of
@@ -702,7 +702,7 @@ The job stream and its consumer group live only in Redis, so Redis must
 **persist** (`appendonly yes`; with no persistence a restart empties it)
 and **never evict** (`maxmemory-policy noeviction`; an `allkeys-*` policy
 evicts the stream under memory pressure).  `compose.yml` and
-`deploy/k8s/redis.yaml` run Redis that way.  Gandalf checks:
+the Helm chart (`deploy/helm/gandalf`) run Redis that way.  Gandalf checks:
 
 - at startup, the API and every worker log an error for each way the
   configured Redis can lose the queue; the monitor alerts on it

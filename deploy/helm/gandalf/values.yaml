@@ -132,13 +132,23 @@ app:
       cooldownPeriod: 300
     # The number of workers when KEDA autoscaling is off.
     replicaCount: 4
+    # Refuse a query once the worker's own memory passes this many MB
+    # (answered QueryTooLarge; the worker lives on) instead of letting the
+    # container be killed at its limit.  Keep it about 1Gi under
+    # resources.limits.memory, and raise both together if large queries
+    # are being refused.  0 turns the check off.
+    query_memory_limit_mb: 3072
+    # A worker runs one query at a time on one CPU.  Its memory is about
+    # 100 MB at rest plus that query's peak: the graph is memory-mapped
+    # and shared by every pod on the node, and at a few GB (graphs built
+    # by gandalf 2.4 or later) it no longer needs room in each worker.
     resources:
       requests:
         cpu: "1000m"
-        memory: "5Gi"
+        memory: "3Gi"
       limits:
         cpu: "1000m"
-        memory: "7Gi"
+        memory: "4Gi"
 
 
   openapi_config:
