@@ -42,6 +42,7 @@ spec:
               # so the data files and the sentinel can never diverge onto
               # different filesystems.
               DEST="{{ .Values.app.gandalf.sharedData.mountPath }}"
+              GRAPH_PATH="{{ include "gandalf.graphPath" . }}"
               SENTINEL="${DEST}/.data-ready"
               CHECKSUM_FILE="${DEST}/.source-url-hash"
               CURRENT_HASH="$SOURCES_HASH"

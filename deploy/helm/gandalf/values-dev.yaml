@@ -47,7 +47,7 @@ app:
 
       # Optional shell command to run after all downloads complete
       # Runs inside the init container with the data volume mounted
-      postDownloadCommand: "ls -lh /data/gandalf_mmap_v1.0.2_v2.2.1"
+      postDownloadCommand: 'ls -lh "$GRAPH_PATH"'
 
       # Resources for the init container (downloads can be memory-light)
       resources:
