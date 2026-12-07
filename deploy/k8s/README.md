@@ -22,6 +22,11 @@ matter are called out inline.
 | `redis.yaml` | The Redis the queue lives in: append-only file on a volume, `noeviction`, `maxmemory` under the container limit. Use it, or a managed Redis set up the same way; Gandalf alerts (`redis_unsafe`) if it is not. |
 | `keda.yaml` | The `ScaledObject` that adds workers when the stream's lag (jobs not yet taken by any worker) grows. |
 
+The Helm chart in `deploy/helm/gandalf` deploys the same pieces.  It keeps
+the graph on a shared volume by default; `app.gandalf.nodeLocal.enabled`
+switches it to the per-node layout described here, downloading the chart's
+`loader.sources` on each node instead of syncing from S3.
+
 Both tiers run the same image; the worker overrides the command with
 `python -m gandalf.worker`.
 

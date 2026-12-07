@@ -89,7 +89,7 @@ spec:
           resources: {{ toYaml .Values.app.gandalf.resources | nindent 12 }}
           {{- end }}
           volumeMounts:
-            # Shared mmap/LMDB data (read-only for the worker)
+            # The graph's files, memory-mapped (read-only)
             - name: {{ include "gandalf.fullname" . }}-data
               mountPath: {{ .Values.app.gandalf.sharedData.mountPath }}
               readOnly: true
@@ -104,11 +104,8 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 6
       volumes:
-        # Shared graph data volume (mmap + LMDB files)
-        - name: {{ include "gandalf.fullname" . }}-data
-          persistentVolumeClaim:
-            claimName: {{ include "gandalf.fullname" . }}-data
-            readOnly: true
+        # The graph's files: the shared volume, or this node's own copy
+        {{- include "gandalf.dataVolume" . | nindent 8 }}
       {{- with .Values.app.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
