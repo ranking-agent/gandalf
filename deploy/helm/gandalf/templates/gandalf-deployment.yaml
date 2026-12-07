@@ -40,7 +40,7 @@ spec:
         # .data-ready and .source-url-hash persist across loads, so "file exists"
         # alone cannot distinguish this load from a stale one.
         - name: gandalf-wait-for-data
-          image: busybox
+          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
           env:
             - name: EXPECTED_HASH
               value: {{ include "gandalf.sourcesHash" . | quote }}

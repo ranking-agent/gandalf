@@ -9,7 +9,7 @@ graph:
 busybox:
   image:
     repository: busybox
-    tag: "1.35"
+    tag: "1.36"
 
 gandalf_queue:
   image:
