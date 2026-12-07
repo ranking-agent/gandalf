@@ -78,7 +78,7 @@ app:
 
       # Optional shell command to run after all downloads complete
       # Runs inside the init container with the data volume mounted
-      postDownloadCommand: "ls -lh"
+      postDownloadCommand: "ls -lh /data/gandalf_mmap_v1.0.2_v2.2.1"
 
       # Resources for the init container (downloads can be memory-light)
       resources:

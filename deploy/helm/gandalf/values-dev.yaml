@@ -6,7 +6,7 @@ replicaCount: 1
 
 image:
   gandalf:
-    tag: 2.3.0
+    tag: 2.3.1
 
 app:
   otel:
@@ -39,14 +39,14 @@ app:
         tag: "1.36"
         pullPolicy: IfNotPresent
       sources:
-        - "https://stars.renci.org/var/translator/gandalf/gandalf_v1.2.0_translatorkg_v1.0.2.tar.gz"
+        - "https://stars.renci.org/var/translator/gandalf/gandalf_v2.2.1_translatorkg_v1.0.2.tar.gz"
 
       # Skip download if data already exists and source URLs haven't changed
       skipIfExists: true
 
       # Optional shell command to run after all downloads complete
       # Runs inside the init container with the data volume mounted
-      postDownloadCommand: "ls -lh /data/gandalf_mmap"
+      postDownloadCommand: "ls -lh /data/gandalf_mmap_v1.0.2_v2.2.1"
 
       # Resources for the init container (downloads can be memory-light)
       resources:
@@ -103,4 +103,3 @@ x_trapi:
     value: "development"
   location:
     value: "RENCI"
-

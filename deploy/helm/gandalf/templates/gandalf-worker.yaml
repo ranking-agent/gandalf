@@ -9,7 +9,7 @@ spec:
   {{- if .Values.app.gandalf_worker.autoscaling.enabled }}
   replicas: 1
   {{- else }}
-  replicas: 4
+  replicas: {{ .Values.app.gandalf_worker.replicaCount }}
   {{- end }}
   selector:
     matchLabels:

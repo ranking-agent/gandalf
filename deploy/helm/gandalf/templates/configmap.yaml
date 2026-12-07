@@ -31,7 +31,7 @@ data:
   GANDALF_JAEGER_PORT: {{ .Values.app.otel.jaegerPort | quote }}
   {{ end }}
 
-  GANDALF_GRAPH_PATH: "{{ .Values.app.gandalf.sharedData.mountPath }}/gandalf_mmap"
+  GANDALF_GRAPH_PATH: "{{ .Values.app.gandalf.sharedData.mountPath }}/gandalf_mmap_v1.0.2_v2.2.1"
   GANDALF_WORKERS: "{{ .Values.app.gandalf.num_workers }}"
   GANDALF_LARGE_RESULT_THRESHOLD: {{ .Values.app.gandalf.large_result_threshold | int64 | quote }}
   GANDALF_MAX_PATH_LIMIT: {{ .Values.app.gandalf.max_path_limit | int64 | quote }}
