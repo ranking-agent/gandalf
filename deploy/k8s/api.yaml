@@ -19,28 +19,35 @@ spec:
         prometheus.io/path: /metrics
     spec:
       initContainers:
-        # The graph DaemonSet (graph.yaml) marks a version ready once it
-        # is on this node's disk and in its page cache.
+        # Wait for the graph DaemonSet (graph.yaml) to finish this node's
+        # download of the graph this pod expects: the readiness file, and
+        # beside it the hash of the source it was downloaded from.
         - name: wait-for-graph
           image: busybox:1.36
           command:
             - sh
             - -c
-            - until [ -f "/data/graphs/$GRAPH_VERSION.ready" ]; do sleep 5; done
+            - |
+              EXPECTED=$(printf %s "$GRAPH_SOURCE" | sha256sum | cut -c1-12)
+              until [ -f /data/.data-ready ] &&
+                    [ "$(cat /data/.source-url-hash 2>/dev/null)" = "$EXPECTED" ]; do
+                echo "waiting for the graph on this node..."
+                sleep 5
+              done
           env:
-            - name: GRAPH_VERSION
-              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_VERSION}}
+            - name: GRAPH_SOURCE
+              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_SOURCE}}
           volumeMounts:
-            - {name: graph, mountPath: /data/graphs, readOnly: true}
+            - {name: graph, mountPath: /data, readOnly: true}
       containers:
         - name: gandalf
           image: ghcr.io/ranking-agent/gandalf:2.2.0
           ports:
             - {name: http, containerPort: 6429}
           env:
-            - name: GRAPH_VERSION
-              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_VERSION}}
-            - {name: GANDALF_GRAPH_PATH, value: /data/graphs/$(GRAPH_VERSION)}
+            - name: GRAPH_DIR
+              valueFrom: {configMapKeyRef: {name: gandalf-graph, key: GRAPH_DIR}}
+            - {name: GANDALF_GRAPH_PATH, value: /data/$(GRAPH_DIR)}
             - {name: GANDALF_LOG_FORMAT, value: json}
             - {name: GANDALF_QUEUE_URL, value: redis://redis:6379/0}
             # Alerts to Slack (optional).  The API's monitor sends the
@@ -59,7 +66,7 @@ spec:
             # Aggregates Prometheus metrics across the gunicorn workers.
             - {name: PROMETHEUS_MULTIPROC_DIR, value: /tmp/prometheus}
           volumeMounts:
-            - {name: graph, mountPath: /data/graphs, readOnly: true}
+            - {name: graph, mountPath: /data, readOnly: true}
           resources:
             requests: {cpu: "500m", memory: 2Gi}
             # The API holds a compressed /query result in memory while it
@@ -96,8 +103,10 @@ spec:
         # share one copy in the node's page cache.
         - name: graph
           hostPath:
-            path: /var/lib/gandalf/graphs
-            type: Directory
+            path: /var/lib/gandalf/gandalf
+            # Created empty if the DaemonSet has not reached this node
+            # yet; the init container then waits for the graph.
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service

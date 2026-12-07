@@ -18,14 +18,13 @@ matter are called out inline.
 |---|---|
 | `api.yaml` | The HTTP tier: validates requests, enqueues jobs, waits for `/query` results, serves the light endpoints. Two replicas; scale on CPU or request rate if ever needed. |
 | `worker.yaml` | The query executors: one job at a time each, graph mounted read-only, Prometheus on port 9100. No Service; nothing calls a worker. |
-| `graph.yaml` | The graph on every node: a DaemonSet that downloads it from S3 to the node's disk and reads it into memory, the ConfigMap naming the version, and the ServiceAccount that reads the bucket. |
+| `graph.yaml` | The graph on every node: a DaemonSet that downloads its archive to the node's disk and reads it into memory, and the ConfigMap naming the archive. |
 | `redis.yaml` | The Redis the queue lives in: append-only file on a volume, `noeviction`, `maxmemory` under the container limit. Use it, or a managed Redis set up the same way; Gandalf alerts (`redis_unsafe`) if it is not. |
 | `keda.yaml` | The `ScaledObject` that adds workers when the stream's lag (jobs not yet taken by any worker) grows. |
 
 The Helm chart in `deploy/helm/gandalf` deploys the same pieces.  It keeps
 the graph on a shared volume by default; `app.gandalf.nodeLocal.enabled`
-switches it to the per-node layout described here, downloading the chart's
-`loader.sources` on each node instead of syncing from S3.
+switches it to the per-node layout these manifests use.
 
 Both tiers run the same image; the worker overrides the command with
 `python -m gandalf.worker`.
@@ -35,35 +34,32 @@ Both tiers run the same image; the worker overrides the command with
 A built graph is small enough to hold in memory (about 6.5 GB for the
 Translator graph), so nothing reads it over the network at query time:
 
-1. Upload the directory `gandalf-build` wrote to
-   `s3://<bucket>/<prefix>/<version>/` and name the bucket, prefix and
-   version in the `gandalf-graph` ConfigMap (`graph.yaml`).
-2. The DaemonSet's pod on each node downloads that version to
-   `/var/lib/gandalf/graphs/<version>` on the node's own disk, reads every
-   file once so it is all in the node's page cache, and writes
-   `<version>.ready` beside it.  A node that already has the version skips
-   the download.
-3. The API and worker pods mount `/var/lib/gandalf/graphs` read-only, wait
-   in an init container for `<version>.ready`, and memory-map the files.
-   Pods on a node map the same files, so there is one copy of the graph in
-   that node's memory however many workers it runs.
+1. Archive the directory `gandalf-build` wrote (`tar czf`) and put it on
+   any server the nodes can reach.  Name its URL and the directory it
+   unpacks to in the `gandalf-graph` ConfigMap (`graph.yaml`).
+2. The DaemonSet's pod on each node downloads and unpacks the archive into
+   `/var/lib/gandalf/gandalf` on the node's own disk, then writes
+   `.source-url-hash` and `.data-ready` beside the graph.  A node that
+   already has the graph from that URL skips the download.  The pod then
+   reads every file once, so the graph is all in the node's page cache.
+3. The API and worker pods mount that directory read-only, wait in an init
+   container for `.data-ready` and the hash of the URL they expect, and
+   memory-map the files.  Pods on a node map the same files, so there is
+   one copy of the graph in that node's memory however many workers it
+   runs.
 
 The DaemonSet's memory request is what keeps that memory free: the
 scheduler subtracts it from what the node offers other pods.  Set the
 request a little above the graph's size on disk and the limit above that.
+The node's disk needs about 7 GB for the graph.
 
-The pod needs read access to the bucket (`s3:GetObject`, `s3:ListBucket`):
-bind an IAM role to the `gandalf-graph` ServiceAccount.  The node's disk
-needs about 7 GB per version kept.
-
-**A new graph.**  Upload it under a new version, change `GRAPH_VERSION`,
-apply, wait for the DaemonSet to be ready everywhere
-(`kubectl rollout status daemonset/gandalf-graph`), then
+**A new graph.**  Change `GRAPH_SOURCE` and `GRAPH_DIR`, apply, then
+`kubectl rollout restart daemonset/gandalf-graph`, wait for it
+(`kubectl rollout status daemonset/gandalf-graph`), and
 `kubectl rollout restart deployment/gandalf-api deployment/gandalf-worker`.
-The old version stays on each node, so pods still running it are
-unaffected; a new node only ever downloads the current one.  On long-lived
-nodes remove old versions once nothing runs them (delete the directory and
-its `.ready` file under `/var/lib/gandalf/graphs`).
+Each node replaces its old graph with the new one; pods still running keep
+the old files they have mapped until they are restarted, so restart them
+promptly.
 
 ## What to size
 
@@ -109,8 +105,7 @@ its `.ready` file under `/var/lib/gandalf/graphs`).
   results never enter Redis.
 - **A new worker** on a node that already has the graph is ready in
   seconds: it maps files that are already in memory.  On a new node it
-  waits for the download first, a minute or two from S3 in the same
-  region.
+  waits for the download first.
 
 ## Watching it
 
