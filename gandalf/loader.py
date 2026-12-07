@@ -32,12 +32,13 @@ See ``gandalf.node_annotations``.
 import shutil
 import tempfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
 from gandalf.biolink import NAMED_THING
 from gandalf.graph import CSRGraph, EdgePropertyStoreBuilder
+from gandalf.edge_id_store import EdgeIdStore
 from gandalf.lmdb_store import (
     LMDBPropertyStore,
     _INITIAL_WRITE_MAP_SIZE,
@@ -46,14 +47,16 @@ from gandalf.lmdb_store import (
     _put_with_resize,
 )
 from gandalf.node_annotations import (
+    DEFAULT_ANNOTATION_ATTEMPTS,
     DEFAULT_ANNOTATION_BATCH_SIZE,
     annotate_node_properties,
 )
 from gandalf.sources import GraphSource, KGXJsonlSource
-from gandalf.trapi import prune_retrieval_sources
+from gandalf.trapi import prune_retrieval_sources, split_source_record_urls
 
 import logging
 import lmdb
+import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,8 @@ def _build_graph_from_source(
     source: GraphSource,
     annotate_nodes: bool = False,
     annotation_batch_size: int = DEFAULT_ANNOTATION_BATCH_SIZE,
+    annotation_attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
+    annotation_cache: Optional[Union[str, Path]] = None,
 ) -> CSRGraph:
     """Build a CSR graph from a :class:`GraphSource` using three-pass streaming.
 
@@ -76,6 +81,10 @@ def _build_graph_from_source(
             ``biothings_annotations`` node attribute. Requires network access
             and the optional ``biothings_annotator`` package.
         annotation_batch_size: CURIEs per Annotator request.
+        annotation_attempts: Tries per Annotator request before it is split
+            to isolate the CURIEs the service rejects.
+        annotation_cache: A JSON-lines file of answers so far, read first and
+            extended as the run goes (``gandalf.node_annotations.AnnotationCache``).
     """
     # =================================================================
     # Pass 1: Vocabulary collection
@@ -132,7 +141,11 @@ def _build_graph_from_source(
     # annotations travel with the graph and cost nothing at query time.
     if annotate_nodes:
         annotated = annotate_node_properties(
-            node_properties, node_id_to_idx, batch_size=annotation_batch_size
+            node_properties,
+            node_id_to_idx,
+            batch_size=annotation_batch_size,
+            attempts=annotation_attempts,
+            cache_path=annotation_cache,
         )
         logger.info("  Annotated %s nodes", f"{annotated:,}")
 
@@ -166,9 +179,24 @@ def _build_graph_from_source(
         max_dbs=0,
         readahead=False,
     )
+    # Per-edge source_record_urls: unique per edge, so kept out of the
+    # interned source lists (see gandalf.trapi.split_source_record_urls) in
+    # a sparse cold store of their own.
+    temp_urls_path = Path(temp_dir) / "temp_source_urls.lmdb"
+    temp_urls_path.mkdir(parents=True, exist_ok=True)
+    urls_env = lmdb.open(
+        str(temp_urls_path),
+        map_size=_INITIAL_WRITE_MAP_SIZE,
+        readonly=False,
+        max_dbs=0,
+        readahead=False,
+    )
+    edges_with_urls = 0
 
     txn = temp_env.begin(write=True)
+    urls_txn = urls_env.begin(write=True)
     pending: List[Tuple[bytes, bytes]] = []
+    urls_pending: List[Tuple[bytes, bytes]] = []
     try:
         for i, edge in enumerate(source.iter_edges()):
             # Fill numpy arrays
@@ -182,10 +210,11 @@ def _build_graph_from_source(
             # Hot path: intern qualifiers, sources and the knowledge_level /
             # agent_type pair TRAPI 2.0 requires on every Edge (already
             # normalized; a source that omits either yields "not_provided").
+            hot_sources, record_urls = split_source_record_urls(edge["sources"])
             prop_builder.add(
                 i,
                 {
-                    "sources": prune_retrieval_sources(edge["sources"]),
+                    "sources": prune_retrieval_sources(hot_sources),
                     "qualifiers": edge["qualifiers"],
                     "knowledge_level": edge.get("knowledge_level"),
                     "agent_type": edge.get("agent_type"),
@@ -197,11 +226,19 @@ def _build_graph_from_source(
             key = _encode_key(i)
             val = encode_attributes(edge["attributes"])
             txn = _put_with_resize(temp_env, txn, key, val, pending)
+            if record_urls:
+                urls_txn = _put_with_resize(
+                    urls_env, urls_txn, key, orjson.dumps(record_urls), urls_pending
+                )
+                edges_with_urls += 1
 
             if (i + 1) % 50_000 == 0:
                 txn.commit()
                 pending.clear()
                 txn = temp_env.begin(write=True)
+                urls_txn.commit()
+                urls_pending.clear()
+                urls_txn = urls_env.begin(write=True)
 
             if (i + 1) % 1_000_000 == 0:
                 logger.debug(
@@ -209,11 +246,14 @@ def _build_graph_from_source(
                 )
 
         txn.commit()
+        urls_txn.commit()
     except BaseException:
         txn.abort()
+        urls_txn.abort()
         raise
     finally:
         temp_env.close()
+        urls_env.close()
 
     logger.debug("  Arrays and temp LMDB built")
 
@@ -261,8 +301,23 @@ def _build_graph_from_source(
         num_edges=edge_count,
     )
 
+    source_urls_store = None
+    if edges_with_urls:
+        logger.info(
+            "  %s edges carry source_record_urls; storing them off the hot path",
+            f"{edges_with_urls:,}",
+        )
+        source_urls_store = LMDBPropertyStore.build_sorted(
+            db_path=Path(temp_dir) / "edge_source_urls.lmdb",
+            temp_db_path=temp_urls_path,
+            sort_permutation=sort_order,
+            num_edges=edge_count,
+            sparse=True,
+        )
+
     # Clean up temp LMDB
     shutil.rmtree(temp_lmdb_path)
+    shutil.rmtree(temp_urls_path)
     # NOTE: sort_order is kept alive — needed for rev_to_fwd mapping below.
 
     # Build CSR offset arrays using searchsorted
@@ -315,6 +370,10 @@ def _build_graph_from_source(
     graph.id_to_predicate = {idx: pred for pred, idx in predicate_to_idx.items()}
     graph.node_properties = node_properties
     graph.node_store = None
+    graph.node_categories = None  # written by save_mmap
+    graph.attribute_columns = None  # written by save_mmap
+    graph.node_id_store = None  # written by save_mmap
+    graph.node_name_store = None  # written by save_mmap
 
     graph.fwd_targets = dst_sorted
     graph.fwd_predicates = pred_sorted
@@ -326,9 +385,10 @@ def _build_graph_from_source(
     graph.rev_to_fwd = rev_to_fwd
 
     graph.edge_properties = edge_properties
-    graph.edge_ids = edge_ids_sorted
-    graph._edge_ids_env = None
+    graph.edge_id_store = EdgeIdStore.from_ids(edge_ids_sorted)
+    del edge_ids_sorted
     graph.lmdb_store = lmdb_store
+    graph.source_urls_store = source_urls_store
 
     # Print statistics
     degrees = [graph.degree(i) for i in range(min(1000, graph.num_nodes))]
@@ -373,6 +433,8 @@ def build_graph_from_jsonl(
     node_jsonl_path,
     annotate_nodes: bool = False,
     annotation_batch_size: int = DEFAULT_ANNOTATION_BATCH_SIZE,
+    annotation_attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
+    annotation_cache: Optional[Union[str, Path]] = None,
 ) -> CSRGraph:
     """Build a CSR graph from KGX jsonl files.
 
@@ -386,12 +448,16 @@ def build_graph_from_jsonl(
         annotate_nodes: Annotate nodes via ``biothings_annotator`` (see
             :func:`gandalf.node_annotations.annotate_node_properties`).
         annotation_batch_size: CURIEs per Annotator request.
+        annotation_attempts: Tries per Annotator request before it is split.
+        annotation_cache: JSON-lines file of answers so far, read and extended.
     """
     source = KGXJsonlSource(edge_jsonl_path, node_jsonl_path)
     return _build_graph_from_source(
         source,
         annotate_nodes=annotate_nodes,
         annotation_batch_size=annotation_batch_size,
+        annotation_attempts=annotation_attempts,
+        annotation_cache=annotation_cache,
     )
 
 
@@ -403,6 +469,8 @@ def build_graph_from_mongo(
     edges_collection: str,
     annotate_nodes: bool = False,
     annotation_batch_size: int = DEFAULT_ANNOTATION_BATCH_SIZE,
+    annotation_attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
+    annotation_cache: Optional[Union[str, Path]] = None,
 ) -> CSRGraph:
     """Build a CSR graph from already-normalized documents in MongoDB.
 
@@ -432,6 +500,8 @@ def build_graph_from_mongo(
             source,
             annotate_nodes=annotate_nodes,
             annotation_batch_size=annotation_batch_size,
+            annotation_attempts=annotation_attempts,
+            annotation_cache=annotation_cache,
         )
     finally:
         source.close()

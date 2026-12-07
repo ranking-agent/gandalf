@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "gandalf.fullname" . }}-data
+  labels:
+    {{- include "gandalf.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  accessModes:
+    {{- toYaml .Values.app.gandalf.persistentVolume.accessModes | nindent 4 }}
+  {{- with .Values.app.gandalf.persistentVolume.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.app.gandalf.persistentVolume.size }}

@@ -11,7 +11,9 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
-from gandalf.search import lookup
+from gandalf import trapi
+from gandalf.config import settings
+from gandalf.search import lookup, reconstruct
 from gandalf.search.edge_constraints import (
     AllowDeny,
     ConstraintError,
@@ -22,6 +24,7 @@ from gandalf.trapi import (
     SCHEMA_VERSION,
     Deadline,
     QueryTimeout,
+    QueryTooLarge,
     TimeoutNotSatisfiable,
     resolve_timeout,
 )
@@ -99,20 +102,25 @@ class TestResponseEnvelope:
     def test_response_omits_parameters_when_not_given(self, graph, bmt):  # noqa: F811
         assert "parameters" not in lookup(graph, affects_query(), bmt=bmt)
 
-    def test_data_release_versions_reported_when_configured(
+    def test_data_release_versions_from_graph_metadata(
         self, graph, bmt, monkeypatch  # noqa: F811
     ):
         from gandalf import trapi
 
         monkeypatch.setattr(
-            trapi.settings, "data_release_versions", '{"translator_kg": "2026_06_21"}'
+            graph, "graph_metadata", {"version": "2026_06_21"}, raising=False
         )
         response = lookup(graph, affects_query(), bmt=bmt)
-        assert response["data_release_versions"] == {"translator_kg": "2026_06_21"}
+        assert response["data_release_versions"] == {
+            trapi.settings.infores: "2026_06_21"
+        }
 
-    def test_data_release_versions_omitted_when_unconfigured(
-        self, graph, bmt  # noqa: F811
+    def test_data_release_versions_omitted_without_metadata_version(
+        self, graph, bmt, monkeypatch  # noqa: F811
     ):
+        monkeypatch.setattr(graph, "graph_metadata", None, raising=False)
+        assert "data_release_versions" not in lookup(graph, affects_query(), bmt=bmt)
+        monkeypatch.setattr(graph, "graph_metadata", {"name": "kg"})
         assert "data_release_versions" not in lookup(graph, affects_query(), bmt=bmt)
 
 
@@ -374,6 +382,95 @@ class TestDeadline:
         assert response["message"]["results"] == []
         assert response["message"]["query_graph"]["nodes"]["n0"]["ids"] == [METFORMIN]
         assert any("timeout" in entry["message"] for entry in response["logs"])
+
+
+class TestMemoryLimit:
+    """Over ``query_memory_limit_mb`` the query is refused, the process kept."""
+
+    def test_no_limit_is_no_check(self, monkeypatch):
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 0)
+        deadline = Deadline(None)
+        assert not deadline
+        deadline.check("edge query")
+
+    def test_a_limit_makes_the_deadline_worth_checking(self, monkeypatch):
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 1_000_000)
+        deadline = Deadline(None)
+        assert deadline
+        monkeypatch.setattr(trapi, "_MEMORY_CHECK_SECONDS", 0.0)
+        deadline.check("edge query")  # far under it
+
+    def test_memory_is_read_at_most_every_interval(self, monkeypatch):
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 1)
+        deadline = Deadline(None)
+        deadline.check("edge query")  # within the interval of its start
+        monkeypatch.setattr(trapi, "_MEMORY_CHECK_SECONDS", 0.0)
+        with pytest.raises(QueryTooLarge, match="edge query, over its limit of 1 MB"):
+            deadline.check("edge query")
+
+    def test_lookup_refuses_a_query_that_passes_it(
+        self, graph, bmt, monkeypatch  # noqa: F811
+    ):
+        # 1 MB is under what any Python process holds, so the first check
+        # refuses the query.
+        monkeypatch.setattr(settings, "query_memory_limit_mb", 1)
+        monkeypatch.setattr(trapi, "_MEMORY_CHECK_SECONDS", 0.0)
+        response = lookup(graph, affects_query(), bmt=bmt, deadline=Deadline(None))
+        assert response["status"] == "QueryTooLarge"
+        assert response["message"]["results"] == []
+        assert "limit of 1 MB" in response["description"]
+
+
+class TestPathLimit:
+    """Over ``max_path_limit`` the query is refused, never truncated."""
+
+    def _paths(self, graph, bmt):  # noqa: F811
+        return len(lookup(graph, affects_query(), bmt=bmt)["message"]["results"])
+
+    def test_over_the_limit_is_refused_with_no_results(
+        self, graph, bmt, monkeypatch  # noqa: F811
+    ):
+        assert self._paths(graph, bmt) > 1
+        monkeypatch.setattr(reconstruct, "MAX_PATH_LIMIT", 1)
+        response = lookup(graph, affects_query(), bmt=bmt)
+        assert response["status"] == "QueryTooLarge"
+        assert response["message"]["results"] == []
+        assert response["message"]["query_graph"]["nodes"]["n0"]["ids"] == [METFORMIN]
+        assert "limit of 1" in response["description"]
+        assert any("too large" in entry["message"] for entry in response["logs"])
+
+    def test_under_the_limit_is_answered_in_full(
+        self, graph, bmt, monkeypatch  # noqa: F811
+    ):
+        # The limit is on intermediate paths, which bound the results.
+        full = lookup(graph, affects_query(), bmt=bmt)["message"]["results"]
+        monkeypatch.setattr(reconstruct, "MAX_PATH_LIMIT", 10_000)
+        response = lookup(graph, affects_query(), bmt=bmt)
+        assert response.get("status", "Success") == "Success"
+        assert len(response["message"]["results"]) == len(full)
+
+    def test_a_query_with_no_join_is_counted_too(
+        self, graph, bmt, monkeypatch  # noqa: F811
+    ):
+        # Without the subclass rewrite a one-hop query has one edge and no
+        # join, so its only paths are that edge's matches.
+        full = lookup(graph, affects_query(), bmt=bmt, subclass=False)
+        assert len(full["message"]["results"]) > 1
+        monkeypatch.setattr(reconstruct, "MAX_PATH_LIMIT", 1)
+        response = lookup(graph, affects_query(), bmt=bmt, subclass=False)
+        assert response["status"] == "QueryTooLarge"
+        assert response["message"]["results"] == []
+        assert "limit of 1" in response["description"]
+
+    def test_endpoint_answers_200_with_the_refusal(
+        self, server, monkeypatch  # noqa: F811
+    ):
+        _, client = server
+        monkeypatch.setattr(reconstruct, "MAX_PATH_LIMIT", 1)
+        resp = client.post("/query", json=affects_query())
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "QueryTooLarge"
+        assert resp.json()["message"]["results"] == []
 
 
 # ---------------------------------------------------------------------------

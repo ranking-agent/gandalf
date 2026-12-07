@@ -1,6 +1,5 @@
 """GANDALF — Plater-compatible TRAPI server."""
 
-import gc
 import logging
 import os
 import time
@@ -10,9 +9,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional, cast
 
-import httpx
 import orjson
-import psutil
+import redis
 from bmt.toolkit import Toolkit
 from fastapi import (
     BackgroundTasks,
@@ -28,13 +26,51 @@ from fastapi.openapi.docs import (
     get_swagger_ui_html,
 )
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.routing import Match
 
-from gandalf import CSRGraph, annotate_response, enrich_knowledge_graph, lookup
+from gandalf import CSRGraph
 from gandalf import otel
-from gandalf.biolink import make_toolkit
 from gandalf.compression import ZstdCompressionMiddleware
+from gandalf.execute import (
+    execute_to_bytes,
+    load_runtime,
+    orjson_default,
+    post_callback,
+    run_query,
+)
 from gandalf.logging_config import configure_logging, request_id_var
+from gandalf.metrics import (
+    HTTP_DURATION,
+    HTTP_REQUESTS,
+    JOBS_ENQUEUED,
+    QUERIES_QUARANTINED,
+    QUEUE_LAG,
+    QUEUE_PENDING,
+    SYNC_WAIT,
+    SYNC_WAIT_TIMEOUTS,
+    SYNC_WAITING,
+    metrics_payload,
+    rss_anon_kb,
+    rss_kb,
+    trim_heap_if_large,
+)
+from gandalf.jobs import (
+    AsyncJobQueue,
+    Job,
+    JobHistory,
+    JobQueue,
+    Quarantined,
+    ResultReader,
+    StoredResult,
+    WorkerRegistry,
+    async_redis_client,
+    log_redis_problems,
+    redis_client,
+)
+from gandalf.notify import Monitor, Notifier, watch_queue
+from gandalf.status import snapshot
 from translator_tom import TOMBase
 from translator_tom.model_dicts import QueryDict
 
@@ -58,15 +94,16 @@ from gandalf.request_validation import (
     reject_retired_trapi_fields,
     require_query_graph,
     validate_edge_node_references,
+    validate_pairs,
     validate_query_graph_is_executable,
     validate_set_interpretation,
+    validate_subclass_qnodes,
 )
 from gandalf.search.edge_constraints import ConstraintError, EdgeConstraints
 from gandalf.search.gc_utils import gc_disabled
 from gandalf.trapi import (
     Deadline,
     TimeoutNotSatisfiable,
-    to_fragments,
     finalize_response,
     query_parameters,
     resolve_timeout,
@@ -82,24 +119,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def _orjson_default(obj):
-    if isinstance(obj, set):
-        return list(obj)
-    if isinstance(obj, bytes):
-        # Edge attributes' stored JSON, or results written as JSON.  Correct,
-        # but slow per entry: responses convert these up front with
-        # to_fragments; this only catches one that was missed.
-        return orjson.Fragment(obj)
-    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
-
-
 class CustomORJSONResponse(JSONResponse):
     media_type = "application/json"
 
     def render(self, content: Any) -> bytes:
         t0 = time.perf_counter()
         data: bytes = orjson.dumps(
-            content, default=_orjson_default, option=orjson.OPT_SERIALIZE_NUMPY
+            content, default=orjson_default, option=orjson.OPT_SERIALIZE_NUMPY
         )
         dt_ms = (time.perf_counter() - t0) * 1000
         size_kb = len(data) / 1024
@@ -164,8 +190,8 @@ def _prepare_query(raw: QueryDict) -> Deadline:
         The :class:`~gandalf.trapi.Deadline` for this query.
 
     Raises:
-        HTTPException: 400 for a malformed or non-executable query graph, or a
-            malformed constraints object,
+        HTTPException: 400 for a malformed or non-executable query graph, a
+            malformed constraints object, or ``pairs`` it cannot apply,
             409 when the requested ``parameters.timeout`` is below what this
             server can answer within, 422 for an unsupported
             ``set_interpretation``.
@@ -176,6 +202,8 @@ def _prepare_query(raw: QueryDict) -> Deadline:
     validate_query_graph_is_executable(query_graph)
     validate_set_interpretation(query_graph)
     validate_edge_node_references(query_graph)
+    validate_pairs(query_graph, raw.get("parameters"))
+    validate_subclass_qnodes(query_graph, raw.get("parameters"))
 
     # Parse each QEdge's constraints up front so a malformed constraint is a
     # 400 here rather than an opaque 500 from deep inside the search.
@@ -223,38 +251,6 @@ _rate_limiter = _TokenBucket(settings.rate_limit) if settings.rate_limit > 0 els
 
 
 # ---------------------------------------------------------------------------
-# Graph loading
-# ---------------------------------------------------------------------------
-
-
-def load_graph(path: str, format: str = "auto") -> CSRGraph:
-    """Load graph from disk.
-
-    Args:
-        path: Path to graph directory (mmap format)
-        format: "auto" (detect from path) or "mmap"
-
-    Returns:
-        Loaded CSRGraph
-    """
-    resolved_path = Path(path)
-
-    if format == "auto":
-        if resolved_path.is_dir():
-            format = "mmap"
-        else:
-            raise ValueError(
-                f"Cannot auto-detect format for: {resolved_path}. Expected a directory."
-            )
-
-    if format == "mmap":
-        graph: CSRGraph = CSRGraph.load_mmap(resolved_path)
-        return graph
-    else:
-        raise ValueError(f"Unknown format: {format}")
-
-
-# ---------------------------------------------------------------------------
 # Module-level graph loading (runs once in master with gunicorn --preload,
 # so every forked worker shares graph RAM via Copy-on-Write).
 # ---------------------------------------------------------------------------
@@ -265,29 +261,67 @@ GRAPH: Optional[CSRGraph] = None
 BMT: Optional[Toolkit] = None
 
 if not _SKIP_PRELOAD:
-    logger.info(
-        "Loading graph from %s (format=%s)...",
-        settings.graph_path,
-        settings.graph_format,
-    )
-    GRAPH = load_graph(settings.graph_path, settings.graph_format)
-    logger.info("Initializing Biolink Model Toolkit...")
-    BMT = make_toolkit()
-
-    # Freeze all objects allocated so far (graph + BMT) into a permanent
-    # generation that the cyclic GC will never scan.  This makes Gen 2
-    # collections cheap because they skip the large CSR arrays.
-    gc.collect()
-    gc.freeze()
-    # Raise thresholds so Gen 2 collections are less frequent even for
-    # the (now-small) unfrozen query-time object set.
-    gc.set_threshold(50_000, 50, 50)
+    GRAPH, BMT = load_runtime()
     logger.info("Graph and BMT loaded at module level (PID=%d).", os.getpid())
+
+# Queue mode (GANDALF_QUEUE_URL): the job stream and result store this
+# process enqueues on and waits on.  Opened per worker process in the
+# lifespan rather than at import, so no Redis connection crosses gunicorn's
+# fork.  All stay None in in-process mode.  /query, /ready and /metrics use
+# the asyncio pair (AQUEUE, RESULTS), so a query waiting for a worker holds
+# no thread; the rest, and the monitor's thread, use the blocking QUEUE.
+QUEUE: Optional[JobQueue] = None
+AQUEUE: Optional[AsyncJobQueue] = None
+RESULTS: Optional[ResultReader] = None
+WORKERS: Optional[WorkerRegistry] = None
+HISTORY: Optional[JobHistory] = None
+NOTIFIER: Optional[Notifier] = None
+MONITOR: Optional[Monitor] = None
 
 
 # ---------------------------------------------------------------------------
 # App lifecycle
 # ---------------------------------------------------------------------------
+
+
+def open_queue() -> None:
+    """Connect this process to the configured job queue (no-op without one)."""
+    global QUEUE, AQUEUE, RESULTS, WORKERS, HISTORY, NOTIFIER, MONITOR
+    if not settings.queue_url or QUEUE is not None:
+        return
+    client = redis_client()
+    QUEUE = JobQueue.from_settings(client)
+    async_client = async_redis_client()
+    AQUEUE = AsyncJobQueue.from_settings(async_client)
+    RESULTS = ResultReader.from_settings(async_client)
+    WORKERS = WorkerRegistry.from_settings(client)
+    HISTORY = JobHistory.from_settings(client)
+    NOTIFIER = Notifier.from_settings(client)
+    watch_queue(QUEUE, NOTIFIER)
+    # Every API process runs a monitor thread; the Redis lock inside makes
+    # exactly one of them, across all pods, the one that looks and alerts.
+    MONITOR = Monitor(
+        client,
+        QUEUE,
+        WORKERS,
+        NOTIFIER,
+        interval_seconds=settings.monitor_interval_seconds,
+        lag_per_worker=settings.alert_queue_lag_per_worker,
+        backlog_seconds=settings.alert_queue_backlog_seconds,
+        stuck_seconds=settings.alert_stuck_seconds,
+    )
+    # Redis not up yet (or still loading its append-only file) must not
+    # fail the boot: /ready answers 503 until it is, the workers create the
+    # group once they reach it, and the monitor checks the configuration.
+    if log_redis_problems(client) is not None:
+        try:
+            QUEUE.ensure_group_at_startup()
+        except redis.RedisError as exc:
+            logger.warning("Could not create the consumer group yet: %s", exc)
+    MONITOR.start()
+    logger.info(
+        "Queue mode: jobs go to %s on %s", settings.queue_stream, settings.queue_url
+    )
 
 
 @asynccontextmanager
@@ -297,6 +331,7 @@ async def lifespan(app: FastAPI):
     # Initialize OTel here (per-worker, post-fork) rather than at import; see
     # gandalf.otel.init_otel for why this must not run in a preloaded master.
     otel.init_otel(app)
+    open_queue()
     heartbeat_stop = None
     if settings.automat_host:
         heartbeat_stop = start_heartbeat(settings)
@@ -304,6 +339,14 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down — releasing resources...")
     if heartbeat_stop is not None:
         heartbeat_stop.set()
+    if MONITOR is not None:
+        MONITOR.stop()
+    if QUEUE is not None:
+        QUEUE.client.close()
+    if AQUEUE is not None:
+        await AQUEUE.client.aclose()
+    if RESULTS is not None:
+        await RESULTS.wait_client.aclose()
     if (
         GRAPH is not None
         and hasattr(GRAPH, "lmdb_store")
@@ -340,36 +383,17 @@ if STATIC_DIR.exists():
 # ---------------------------------------------------------------------------
 
 
-def _current_rss_kb() -> int:
-    """Current resident set size in KB. Cross-platform via psutil.
+def _route_template(request: Request) -> str:
+    """The matched route's path template (``/node/{curie}``), for metric labels.
 
-    Constructs psutil.Process() per call rather than caching, so that with
-    gunicorn preload_app=True each worker reads its own RSS instead of the
-    master's PID it inherited at fork time.
+    A per-CURIE path would be one label value per node; the template keeps
+    the cardinality to the number of routes.
     """
-    return int(psutil.Process().memory_info().rss) // 1024
-
-
-def _current_rss_anon_kb() -> int:
-    """Anonymous (private, non-file-backed) RSS in KB.
-
-    Reads RssAnon from /proc/self/status on Linux — this is the precise
-    metric for OOM risk, since file-backed pages (LMDB, .so files) are
-    reclaimable but anon pages are not. Falls back to psutil's USS on
-    non-Linux; USS additionally includes private file mappings, but it's
-    the closest cross-platform approximation.
-    """
-    try:
-        with open("/proc/self/status", "rb") as f:
-            for line in f:
-                if line.startswith(b"RssAnon:"):
-                    return int(line.split()[1])
-    except OSError:
-        pass
-    try:
-        return int(psutil.Process().memory_full_info().uss) // 1024
-    except Exception:
-        return -1
+    for route in APP.router.routes:
+        match, _ = route.matches(request.scope)
+        if match == Match.FULL:
+            return str(getattr(route, "path", request.url.path))
+    return "unmatched"
 
 
 @APP.middleware("http")
@@ -404,8 +428,8 @@ async def request_middleware(request: Request, call_next):
             )
 
     pid = os.getpid()
-    rss_start_kb = _current_rss_kb()
-    anon_start_kb = _current_rss_anon_kb()
+    rss_start_kb = rss_kb()
+    anon_start_kb = rss_anon_kb()
     logger.info(
         "request start pid=%s rss_kb=%s anon_kb=%s %s %s",
         pid,
@@ -417,9 +441,13 @@ async def request_middleware(request: Request, call_next):
 
     t_start = time.monotonic()
     response: Response = await call_next(request)
-    duration_ms = (time.monotonic() - t_start) * 1000
-    rss_end_kb = _current_rss_kb()
-    anon_end_kb = _current_rss_anon_kb()
+    duration_s = time.monotonic() - t_start
+    duration_ms = duration_s * 1000
+    route = _route_template(request)
+    HTTP_REQUESTS.labels(request.method, route, str(response.status_code)).inc()
+    HTTP_DURATION.labels(request.method, route).observe(duration_s)
+    rss_end_kb = rss_kb()
+    anon_end_kb = rss_anon_kb()
 
     def _delta(start: int, end: int) -> int:
         return end - start if start >= 0 and end >= 0 else -1
@@ -490,6 +518,13 @@ async def root():
     return RedirectResponse(url="/docs")
 
 
+@APP.head("/", include_in_schema=False)
+@APP.head("/health", include_in_schema=False)
+async def head_alive() -> Response:
+    """Liveness for checkers that send a bare ``HEAD``: 200, no body."""
+    return Response(status_code=200)
+
+
 # ---------------------------------------------------------------------------
 # Documentation
 # ---------------------------------------------------------------------------
@@ -505,6 +540,138 @@ async def custom_swagger_ui_html(req: Request) -> HTMLResponse:
         openapi_url=openapi_url,
         title=APP.title + " - Swagger UI",
         swagger_favicon_url=swagger_favicon_url,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Health, readiness, metrics
+# ---------------------------------------------------------------------------
+
+
+@APP.get("/health", include_in_schema=False)
+async def health() -> dict:
+    """Liveness: the process answers HTTP.
+
+    Deliberately checks nothing else.  A worker busy compressing a
+    multi-gigabyte response answers this late, not wrong, so the probe that
+    calls it needs a generous timeout rather than a stricter check here.
+    """
+    return {"status": "ok"}
+
+
+@APP.get("/ready", include_in_schema=False)
+async def ready() -> JSONResponse:
+    """Readiness: this process can take a query right now.
+
+    The graph is loaded and, in queue mode, Redis answers.  503 takes the
+    pod out of the Service until it does.
+
+    Async, so the probe never waits for a thread behind the queries (an
+    in-process query holds one for as long as it runs): a busy pod must
+    still answer its probe, or it is taken out of the Service and its new
+    connections refused.
+    """
+    if GRAPH is None:
+        return JSONResponse(status_code=503, content={"status": "graph not loaded"})
+    if settings.queue_url:
+        # Readiness is the one place a Redis failure must become a status
+        # code rather than an exception: the probe reads the code.
+        try:
+            reachable = AQUEUE is not None and await AQUEUE.ping()
+        except redis.RedisError as exc:
+            logger.warning("Readiness: queue unreachable: %s", exc)
+            reachable = False
+        if not reachable:
+            return JSONResponse(
+                status_code=503, content={"status": "queue unreachable"}
+            )
+    return JSONResponse(content={"status": "ready"})
+
+
+@APP.get("/metrics", include_in_schema=False)
+async def metrics() -> Response:
+    """Prometheus metrics for this process (all gunicorn workers, aggregated).
+
+    Async for the same reason as ``/ready``: a scrape of a busy pod must not
+    wait for a thread, since that is when its numbers are wanted.
+    """
+    if AQUEUE is not None:
+        # A Redis outage must not fail the scrape: the other metrics are
+        # most wanted exactly then, and /ready already reports the outage.
+        try:
+            stats = await AQUEUE.stats()
+        except redis.RedisError as exc:
+            logger.warning("Metrics: queue stats unavailable: %s", exc)
+        else:
+            QUEUE_LAG.set(stats.lag)
+            QUEUE_PENDING.set(stats.pending)
+    body, content_type = metrics_payload()
+    return Response(content=body, media_type=content_type)
+
+
+# ---------------------------------------------------------------------------
+# Status page
+# ---------------------------------------------------------------------------
+
+_STATUS_PAGE = (STATIC_DIR / "status.html").read_text(encoding="utf-8")
+
+
+@APP.get("/status", include_in_schema=False)
+async def status_page() -> HTMLResponse:
+    """The live status page: queue, workers, recent jobs, this pod.
+
+    Self-contained HTML that polls ``status.json`` (relative, so it works
+    behind any path prefix) and needs nothing outside this server.
+    """
+    return HTMLResponse(_STATUS_PAGE)
+
+
+@APP.get("/status.json", include_in_schema=False)
+def status_json(
+    recent: int = Query(50, ge=1, le=max(1, settings.history_maxlen))
+) -> dict:
+    """The data behind ``/status``; see :mod:`gandalf.status`."""
+    try:
+        return snapshot(GRAPH, QUEUE, WORKERS, HISTORY, NOTIFIER, recent=recent)
+    except redis.RedisError as exc:
+        raise HTTPException(503, f"Queue unavailable: {type(exc).__name__}") from exc
+
+
+@APP.get("/status/jobs/{job_id}", include_in_schema=False)
+def status_job(job_id: str) -> Response:
+    """The whole request of a job that is running, waiting or dead-lettered.
+
+    The status page's tables show a few words about each query; this is the
+    query itself, as the API normalized it, to read or to send again.
+    *job_id* may be the first eight or more characters of the id.  A job
+    that finished normally is gone from the stream soon after, and is a 404.
+    """
+    if QUEUE is None:
+        raise HTTPException(404, "No queue is configured")
+    if len(job_id) < 8:
+        raise HTTPException(400, "Give at least the first 8 characters of the job id")
+    try:
+        found = QUEUE.find_job(job_id)
+    except redis.RedisError as exc:
+        raise HTTPException(503, f"Queue unavailable: {type(exc).__name__}") from exc
+    if found is None:
+        raise HTTPException(404, "No running, waiting or dead-lettered job has that id")
+    state, job = found
+    return Response(
+        orjson.dumps(
+            {
+                "job_id": job.job_id,
+                "state": state,
+                "mode": job.mode,
+                "accepted_at": job.accepted_at,
+                "timeout": job.budget,
+                "callback": job.callback,
+                "request_id": job.request_id,
+                "query": job.query,
+            },
+            option=orjson.OPT_INDENT_2,
+        ),
+        media_type="application/json",
     )
 
 
@@ -605,8 +772,9 @@ _CONFLICT_RESPONSE: dict[int | str, dict[str, Any]] = {
     response_model_exclude_none=True,
     responses={200: {"model": TRAPIResponse}, **_CONFLICT_RESPONSE},
 )
-def sync_lookup(
-    request: dict = Body(...),
+async def sync_lookup(
+    request: Request,
+    body: dict = Body(...),
     profile: Optional[bool] = Query(
         None,
         description="Emit per-stage timings into message.logs as ProfileStage / ProfileSummary entries",
@@ -620,28 +788,60 @@ def sync_lookup(
 
     The body is taken as a raw dict and not run through Pydantic validation
     unless ``validate_responses`` is enabled -- see ``_request_dict``.
+
+    In queue mode the query becomes a job for a worker process and this
+    handler waits for its result on the event loop, holding no thread, so
+    the number of queries waiting is bounded by memory rather than by the
+    thread pool; otherwise it runs here, on the thread pool.
     """
     otel.record_baggage()
     if GRAPH is None:
         raise HTTPException(503, "Graph not loaded")
+    # The previous response's pages are free by now; return them before
+    # building (or receiving) the next one.  On a thread, since the trim
+    # takes longer the bigger the heap, and the event loop must not wait.
+    await run_in_threadpool(trim_heap_if_large, settings.heap_trim_threshold_mb)
 
-    raw = _request_dict(request, TRAPIQuery)
-    params = query_parameters(raw)
+    raw = _request_dict(body, TRAPIQuery)
 
-    # Rehydration: skip lookup entirely, only enrich the supplied knowledge graph.
-    if params.get("rehydrate") is not None:
-        enrich_knowledge_graph(raw, GRAPH)
-        return _trapi_response(finalize_response({"message": raw["message"]}, raw))
+    # Rehydration enriches the supplied knowledge graph and runs no lookup,
+    # so it has no query graph to validate and no time budget.
+    rehydrate = query_parameters(raw).get("rehydrate") is not None
+    deadline = None if rehydrate else _prepare_query(raw)
 
-    deadline = _prepare_query(raw)
+    if AQUEUE is not None:
+        try:
+            _refuse_if_quarantined(await AQUEUE.quarantined(raw))
+        except redis.RedisError as exc:
+            # The enqueue that follows answers 503 if Redis is really gone.
+            logger.warning("quarantine check failed: %s", exc)
+        accept_encoding = request.headers.get("accept-encoding", "")
+        return await _queued_lookup(raw, bool(profile), deadline, accept_encoding)
+    return await run_in_threadpool(_lookup_in_process, raw, bool(profile), deadline)
 
-    sc = params.get("subclass", True)
-    subclass_depth = params.get("subclass_depth", 1)
-    dehydrated_param = params.get("dehydrated")
-    filter_config = params.get("filter_config")
-    annotator_config = params.get("annotator_config") or {}
-    profile_param = bool(profile)
 
+def _refuse_if_quarantined(quarantined: Optional[Quarantined]) -> None:
+    """Answer 422 for a query that matches a recent dead letter.
+
+    Such a query OOM-killed the workers that ran it, so sending it again
+    would only kill two more (see ``queue_quarantine_seconds``).
+    """
+    if quarantined is None:
+        return
+    QUERIES_QUARANTINED.inc()
+    logger.warning("query refused: it matches dead-lettered job %s", quarantined.job_id)
+    raise HTTPException(422, quarantined.reason())
+
+
+def _lookup_in_process(
+    raw: QueryDict, profile: bool, deadline: Optional[Deadline]
+) -> Any:
+    """Run a ``/query`` in this process (no queue configured), on a thread.
+
+    Returns:
+        The rendered response, or the raw dict when FastAPI is to validate it.
+    """
+    assert GRAPH is not None  # sync_lookup answers 503 without one
     # Keep GC paused until the response has been serialized and freed.
     # lookup() pauses it too, but lets it resume as it returns; the next
     # allocation would then trigger a collection over every object of the
@@ -650,29 +850,132 @@ def sync_lookup(
     # never gets scanned: it holds no reference cycles, so dropping it frees
     # it, and the collection that runs on resuming finds little left.
     with gc_disabled():
-        response = lookup(
+        # Edge attributes served straight from the graph's JSON, and results
+        # written straight to JSON, unless FastAPI is to validate the
+        # response, which needs them as Python objects.
+        response = run_query(
             GRAPH,
+            BMT,
             raw,
-            bmt=BMT,
-            subclass=sc,
-            subclass_depth=subclass_depth,
-            filter_config=filter_config,
-            log_level=params.get("log_level"),
-            dehydrated=dehydrated_param,
-            profile=profile_param,
+            profile=profile,
             deadline=deadline,
-            # Edge attributes served straight from the graph's JSON, and
-            # results written straight to JSON, unless FastAPI is to validate
-            # the response, which needs them as Python objects.
-            attributes_as_json=not _validate,
-            results_as_json=not _validate,
+            as_json=not _validate,
         )
-        if annotator_config:
-            annotate_response(response, GRAPH, annotator_config)
-        to_fragments(response)
         rendered = _trapi_response(response)
         del response
     return rendered
+
+
+#: /query calls this process is waiting on.  Each holds one connection of
+#: the result reader's wait pool, so there are at most queue_max_waiting.
+_waiting = 0
+
+
+async def _queued_lookup(
+    raw: QueryDict,
+    profile: bool,
+    deadline: Optional[Deadline],
+    accept_encoding: str,
+) -> Response:
+    """Enqueue a ``/query`` and wait for a worker's answer.
+
+    The wait is the client's time budget plus a grace period for the
+    worker's own Timeout response to arrive, or the configured maximum for a
+    query with no budget.  A result that never comes is a 504: the queue is
+    deeper than the budget allows, which is what the queue lag metric and
+    the autoscaler are there to prevent.
+
+    The result is stored zstd-compressed; a client that accepts zstd gets
+    those bytes as they are, anyone else gets them decompressed here.
+
+    A process already waiting on ``queue_max_waiting`` queries answers 503
+    before enqueueing, so no worker runs a query nobody will collect.
+    """
+    global _waiting
+    if _waiting >= settings.queue_max_waiting:
+        raise HTTPException(
+            503,
+            f"This server is already waiting on {_waiting} queries; retry shortly.",
+            headers={"Retry-After": "1"},
+        )
+    _waiting += 1
+    SYNC_WAITING.inc()
+    try:
+        return await _enqueue_and_wait(raw, profile, deadline, accept_encoding)
+    finally:
+        _waiting -= 1
+        SYNC_WAITING.dec()
+
+
+async def _enqueue_and_wait(
+    raw: QueryDict,
+    profile: bool,
+    deadline: Optional[Deadline],
+    accept_encoding: str,
+) -> Response:
+    """Put the ``/query`` on the stream and answer with its result (or 504).
+
+    The job carries this request's trace context, so the worker's spans
+    join the request's trace (see :mod:`gandalf.otel`).
+    """
+    assert AQUEUE is not None and RESULTS is not None
+    trace_headers: dict[str, str] = {}
+    otel.inject_headers(trace_headers)
+    job = Job.new(
+        raw,
+        profile=profile,
+        budget=deadline.budget if deadline is not None else None,
+        trace_headers=trace_headers,
+        request_id=request_id_var.get(""),
+    )
+    otel.set_attributes(**{"gandalf.job_id": job.job_id})
+    wait = job.wait_seconds()
+    t0 = time.monotonic()
+    # Redis down is a 503, not a 500: the client can retry, and /ready is
+    # already telling the load balancer the same thing.
+    try:
+        await AQUEUE.enqueue(job)
+        JOBS_ENQUEUED.labels("sync").inc()
+        otel.add_event("job.enqueued")
+        logger.info("job %s enqueued; waiting up to %.0fs", job.job_id, wait)
+        result = await RESULTS.wait(job.job_id, timeout=wait)
+    except redis.RedisError as exc:
+        logger.error("job %s: queue unavailable: %s", job.job_id, exc)
+        raise HTTPException(503, f"Queue unavailable: {type(exc).__name__}") from exc
+    SYNC_WAIT.observe(time.monotonic() - t0)
+    otel.add_event(
+        "job.result_received" if result is not None else "job.wait_timed_out"
+    )
+    if result is None:
+        SYNC_WAIT_TIMEOUTS.inc()
+        raise HTTPException(
+            504,
+            f"Query {job.job_id} did not complete within {wait:.0f}s; "
+            "the queue may be deeper than the requested timeout allows.",
+        )
+    await RESULTS.delete(job.job_id)
+    return await _stored_response(result, accept_encoding)
+
+
+async def _stored_response(result: StoredResult, accept_encoding: str) -> Response:
+    """Answer with a stored result, compressed when the client takes zstd.
+
+    Decompressing for a client that does not is done on a thread: it can be
+    gigabytes, and the event loop is serving every other waiting query.
+    """
+    if settings.compress_response_enabled and "zstd" in accept_encoding.lower():
+        # The compression middleware leaves an already-encoded body alone.
+        return Response(
+            content=result.compressed,
+            status_code=result.http_status,
+            media_type="application/json",
+            headers={"Content-Encoding": "zstd"},
+        )
+    return Response(
+        content=await run_in_threadpool(result.decompress),
+        status_code=result.http_status,
+        media_type="application/json",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -687,88 +990,81 @@ def _async_lookup(
     profile: bool = False,
     deadline: Optional[Deadline] = None,
 ):
-    """Execute lookup and POST results to callback URL.
+    """Execute lookup in this process and POST results to callback URL.
 
-    ``trace_headers`` carries the W3C trace context (``traceparent`` /
-    ``tracestate``) captured from the original ``/asyncquery`` request so the
-    callback POST stays linked to the originating trace.  The background task
-    runs in a worker thread that does not inherit the request's contextvars,
-    so the headers must be passed explicitly.  ``profile`` arrives from the
-    request's URL query parameter (it is no longer a body field).  ``deadline``
-    likewise carries the client's ``parameters.timeout`` budget, measured from
-    when the request was accepted.
+    The in-process ``/asyncquery`` path (no queue configured): a FastAPI
+    background task on the thread pool.  ``trace_headers`` carries the W3C
+    trace context captured from the original request, since the thread does
+    not inherit the request's contextvars; ``deadline`` carries the client's
+    ``parameters.timeout`` budget, measured from when the request was
+    accepted.
     """
     if GRAPH is None:
         raise HTTPException(503, "Graph not loaded")
-    params = query_parameters(query)
-
     # GC stays paused until the response is serialized and freed, as in
-    # sync_lookup.
-    with gc_disabled():
-        # Rehydration: skip lookup entirely, only enrich the supplied knowledge graph.
-        if params.get("rehydrate") is not None:
-            enrich_knowledge_graph(query, GRAPH)
-            response = finalize_response({"message": query["message"]}, query)
-        else:
-            subclass = params.get("subclass", True)
-            subclass_depth = params.get("subclass_depth", 1)
-            dehydrated = params.get("dehydrated")
-            filter_config = params.get("filter_config")
-            annotator_config = params.get("annotator_config") or {}
-            response = lookup(
-                GRAPH,
-                query,
-                bmt=BMT,
-                subclass=subclass,
-                subclass_depth=subclass_depth,
-                filter_config=filter_config,
-                log_level=params.get("log_level"),
-                dehydrated=dehydrated,
-                profile=profile,
-                deadline=deadline,
-                attributes_as_json=True,
-                results_as_json=True,
-            )
-            if annotator_config:
-                annotate_response(response, GRAPH, annotator_config)
-            to_fragments(response)
-        try:
-            # Serialize with orjson rather than httpx's stdlib-json ``json=``
-            # path, which is markedly slower for large result sets.
-            body = orjson.dumps(
-                response, default=_orjson_default, option=orjson.OPT_SERIALIZE_NUMPY
-            )
-        except Exception:
-            logger.exception("Callback to %s failed", callback_url)
-            return
-        finally:
-            del response
-
-    try:
-        headers = dict(trace_headers or {})
-        headers["Content-Type"] = "application/json"
-        with httpx.Client(timeout=httpx.Timeout(timeout=600.0)) as client:
-            res = client.post(callback_url, content=body, headers=headers)
-            res.raise_for_status()
-            logger.info("Posted to %s with code %s", callback_url, res.status_code)
-    except Exception:
-        logger.exception("Callback to %s failed", callback_url)
+    # sync_lookup; the serialized bytes are posted with GC back on.
+    body = execute_to_bytes(GRAPH, BMT, query, profile=profile, deadline=deadline)
+    post_callback(callback_url, body, trace_headers)
 
 
-def _async_accepted(callback: str) -> dict:
+def _async_accepted(callback: str, job_id: Optional[str] = None) -> dict:
     """Build the TRAPI AsyncQueryResponse for an accepted job.
 
-    TRAPI 2.0 requires ``job_id``; gandalf runs the query in this process and
-    POSTs the result to the callback rather than exposing an
-    ``/asyncquery_status`` endpoint, so the id identifies the job in this
-    server's logs.
+    TRAPI 2.0 requires ``job_id``; gandalf POSTs the result to the callback
+    rather than exposing an ``/asyncquery_status`` endpoint, so the id
+    identifies the job in this server's (and, in queue mode, the worker's)
+    logs.
     """
     return {
         "status": "Accepted",
         "description": "Query has been queued.",
-        "job_id": request_id_var.get("") or str(uuid.uuid4())[:8],
+        "job_id": job_id or request_id_var.get("") or str(uuid.uuid4())[:8],
         "callback": callback,
     }
+
+
+def _dispatch_async(
+    background_tasks: BackgroundTasks,
+    callback: str,
+    raw: QueryDict,
+    profile: bool,
+    deadline: Optional[Deadline],
+) -> dict:
+    """Hand an accepted ``/asyncquery`` to a worker or a background task.
+
+    The OTel trace context is captured now, while still inside the request
+    span, so whoever runs the query can propagate it to the callback.  When
+    OTel is disabled the carrier stays empty.
+    """
+    trace_headers: dict[str, str] = {}
+    otel.inject_headers(trace_headers)
+    if QUEUE is not None:
+        job = Job.new(
+            raw,
+            profile=profile,
+            budget=deadline.budget if deadline is not None else None,
+            callback=callback,
+            trace_headers=trace_headers,
+            request_id=request_id_var.get(""),
+        )
+        otel.set_attributes(**{"gandalf.job_id": job.job_id})
+        try:
+            _refuse_if_quarantined(QUEUE.quarantined(raw))
+            QUEUE.enqueue(job)
+        except redis.RedisError as exc:
+            logger.error("job %s: queue unavailable: %s", job.job_id, exc)
+            raise HTTPException(
+                503, f"Queue unavailable: {type(exc).__name__}"
+            ) from exc
+        JOBS_ENQUEUED.labels("callback").inc()
+        otel.add_event("job.enqueued")
+        logger.info("job %s enqueued for callback %s", job.job_id, callback)
+        return _async_accepted(callback, job.job_id)
+    logger.info("Doing async lookup for %s", callback)
+    background_tasks.add_task(
+        _async_lookup, callback, raw, trace_headers, profile, deadline
+    )
+    return _async_accepted(callback)
 
 
 @APP.post("/asyncquery", responses=_CONFLICT_RESPONSE)
@@ -797,16 +1093,10 @@ def async_query(
     ):
         raise HTTPException(400, "callback must be an http:// or https:// URL")
 
-    trace_headers: dict[str, str] = {}
     # Rehydration: skip lookup/workflow validation, only enrich the supplied
     # knowledge graph in the background and POST it to the callback.
     if query_parameters(raw).get("rehydrate") is not None:
-        otel.inject_headers(trace_headers)
-        logger.info("Doing async rehydration for %s", callback)
-        background_tasks.add_task(
-            _async_lookup, callback, raw, trace_headers, bool(profile), None
-        )
-        return _async_accepted(callback)
+        return _dispatch_async(background_tasks, callback, raw, bool(profile), None)
 
     # Parse the requested workflow.  TRAPI models Operation as a union of ~30
     # per-operation types; this server implements two op ids, so the branch
@@ -827,7 +1117,9 @@ def async_query(
         results = raw["message"].get("results") or []
         if int(max_results) < len(results):
             raw["message"]["results"] = results[: int(max_results)]
-        return _trapi_response(finalize_response({"message": raw["message"]}, raw))
+        return _trapi_response(
+            finalize_response({"message": raw["message"]}, raw, graph=GRAPH)
+        )
     if workflow_dicts[0].get("id") != "lookup":
         raise HTTPException(400, "operations must have id 'lookup'")
 
@@ -835,19 +1127,7 @@ def async_query(
         raise HTTPException(422, "set_interpretation MANY not supported.")
 
     deadline = _prepare_query(raw)
-
-    # Capture the active OTel trace context now (while still inside the
-    # request span) so the background callback can propagate it to the
-    # downstream service.  When OTel is disabled this is a no-op and the
-    # carrier stays empty.
-    otel.inject_headers(trace_headers)
-
-    logger.info("Doing async lookup for %s", callback)
-    background_tasks.add_task(
-        _async_lookup, callback, raw, trace_headers, bool(profile), deadline
-    )
-
-    return _async_accepted(callback)
+    return _dispatch_async(background_tasks, callback, raw, bool(profile), deadline)
 
 
 def _custom_openapi() -> dict:

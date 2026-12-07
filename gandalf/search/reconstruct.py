@@ -12,8 +12,9 @@ from translator_tom.model_dicts import NodeDict
 
 from gandalf.config import settings
 from gandalf.profiler import current_profiler
+from gandalf.search.edge_matches import EdgeMatches
 from gandalf.search.path_arrays import PathArrays
-from gandalf.trapi import ensure_node_category
+from gandalf.trapi import QueryTooLarge, ensure_node_category
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +28,10 @@ DEBUG_PATHS_TSV = settings.debug_paths_tsv
 # predicates. This avoids expensive per-edge property lookups on large result sets.
 LARGE_RESULT_PATH_THRESHOLD = settings.large_result_threshold
 
-# Maximum number of intermediate paths allowed during join operations.
-# When exceeded, paths are truncated to this limit and a warning is printed.
+# Maximum number of paths allowed at any point of reconstruction: the first
+# edge's matches, then each join's output.
+# A join that would build more raises QueryTooLarge before allocating them,
+# and the query is answered with no results rather than a truncated set.
 # Set to 0 to disable the limit.
 MAX_PATH_LIMIT = settings.max_path_limit
 
@@ -66,6 +69,7 @@ def reconstruct_paths(
     dehydrated=None,
     bmt=None,
     logger: Optional[logging.Logger] = None,
+    attributes_as_json: bool = False,
 ):
     """Reconstruct complete paths by iteratively joining edge results.
 
@@ -75,12 +79,15 @@ def reconstruct_paths(
     Args:
         graph: CSRGraph instance
         query_graph: Original query graph
-        edge_results: Dict of edge_id -> [(subj_idx, pred, obj_idx, via_inverse, fwd_edge_idx), ...]
+        edge_results: Dict of edge_id -> EdgeMatches
         edge_order: List of edge IDs in original query order
         edge_inverse_preds: (Deprecated, kept for compatibility) Dict of edge_id -> set of inverse predicates
         logger: Logger to emit this query's records to.  ``lookup`` passes the
             query's own logger so that entries reach that query's TRAPI logs
             and no other's.  Defaults to the module logger.
+        attributes_as_json: In a full response, give each node's
+            ``attributes`` as the JSON stored in the graph (``bytes``), as
+            ``lookup(attributes_as_json=True)`` does for edges.
 
     Returns:
         PathArrays object, or None if no paths found
@@ -129,6 +136,15 @@ def reconstruct_paths(
 
     if num_paths == 0:
         return None
+    # The first edge's matches are the first partial paths, and all of them
+    # when the query has one edge: counted like any join's output.
+    if MAX_PATH_LIMIT > 0 and num_paths > MAX_PATH_LIMIT:
+        raise QueryTooLarge(
+            f"Query too large: edge '{first_edge_id}' alone matches "
+            f"{num_paths:,} paths, over this server's limit of "
+            f"{MAX_PATH_LIMIT:,}. Narrow it with more specific ids, categories "
+            "or predicates."
+        )
 
     # Pre-allocate arrays for nodes, predicates, and via_inverse flags
     max_nodes = len(query_graph["nodes"])
@@ -208,18 +224,22 @@ def reconstruct_paths(
             edge_keys = np.zeros(len(edge.subj), dtype=np.int8)
             new_node_cols = {subj_col: edge.subj, obj_col: edge.obj}
 
-        paths_nodes, paths_preds, paths_via_inverse, paths_fwd_edge_idx = _join(
-            paths_nodes,
-            paths_preds,
-            paths_via_inverse,
-            paths_fwd_edge_idx,
-            path_keys,
-            edge_keys,
-            edge,
-            new_node_cols,
-            join_idx,
-            logger=logger,
-        )
+        try:
+            paths_nodes, paths_preds, paths_via_inverse, paths_fwd_edge_idx = _join(
+                paths_nodes,
+                paths_preds,
+                paths_via_inverse,
+                paths_fwd_edge_idx,
+                path_keys,
+                edge_keys,
+                edge,
+                new_node_cols,
+                join_idx,
+                logger=logger,
+            )
+        except QueryTooLarge:
+            join_cm.__exit__(None, None, None)
+            raise
 
         t_join_end = time.perf_counter()
         prof.add_metric("paths_out", len(paths_nodes))
@@ -266,49 +286,35 @@ def reconstruct_paths(
     t_cache_start = time.perf_counter()
     with prof.stage("node_cache_build"):
         unique_node_indices = np.unique(paths_nodes[:, :num_node_cols])
-
-        # Fetch all node properties and IDs in two single-transaction batch
-        # reads (sorted for B-tree locality) instead of one LMDB lookup per
-        # node.  For result sets with hundreds of thousands of unique nodes
-        # this collapses ~N transactions into 2.
-        props_batch = graph.get_all_node_properties_batch(unique_node_indices)
-        id_batch = graph.get_node_ids_batch(unique_node_indices)
-
-        node_cache = {}
-        node_id_cache = {}
-        # Nodes share a few dozen distinct category lists, and resolving the
-        # most specific one costs a BMT call per category, so resolve each
-        # distinct list once.
-        specific_categories: dict[tuple, list] = {}
-        for node_idx in unique_node_indices:
-            # pop (not get) so each property dict is freed as it is consumed,
-            # avoiding a transient 2x peak alongside node_cache.
-            all_props = props_batch.pop(int(node_idx), {})
-            # TRAPI 2.0 admits no nulls and requires at least one category on
-            # every Node, so a missing name yields no "name" key and a node
-            # with no stored category falls back to NamedThing.  (Node
-            # attributes may legitimately be an empty list.)
-            node_props: NodeDict
-            if lightweight and bmt is not None:
-                categories = tuple(all_props.get("categories", []))
-                specific = specific_categories.get(categories)
-                if specific is None:
-                    specific = _get_most_specific_category(list(categories), bmt)
-                    specific_categories[categories] = specific
-                # A list of its own per node, so no response code that
-                # edits one node's categories can reach another's.
-                node_props = {"categories": list(specific)}
-                name = all_props.get("name")
-                if name is not None:
-                    node_props["name"] = name
-            else:
-                node_props = cast("NodeDict", all_props.copy())
-                if node_props.get("name") is None:
-                    node_props.pop("name", None)
-                if "attributes" not in node_props:
-                    node_props["attributes"] = []
-            node_cache[node_idx] = ensure_node_category(node_props)
-            node_id_cache[node_idx] = id_batch.get(int(node_idx))
+        node_cache: dict = {}
+        node_id_cache: dict = {}
+        name_store = getattr(graph, "node_name_store", None)
+        category_index = getattr(graph, "node_categories", None)
+        if (
+            lightweight
+            and bmt is not None
+            and name_store is not None
+            and category_index is not None
+        ):
+            _dehydrated_node_cache(
+                graph,
+                bmt,
+                unique_node_indices,
+                name_store,
+                category_index,
+                node_cache,
+                node_id_cache,
+            )
+        else:
+            _node_cache_from_records(
+                graph,
+                bmt,
+                lightweight,
+                unique_node_indices,
+                node_cache,
+                node_id_cache,
+                attributes_as_json=attributes_as_json and not lightweight,
+            )
         prof.add_metric("unique_nodes", int(len(unique_node_indices)))
 
     t_cache_end = time.perf_counter()
@@ -550,34 +556,36 @@ class _EdgeArrays(NamedTuple):
     fwd_edge_idx: np.ndarray
 
 
-def _edge_arrays(edge_matches, get_pred_idx) -> _EdgeArrays:
-    """Convert ``query_edge`` match tuples into query-aligned arrays.
+def _edge_arrays(edge_matches: EdgeMatches, get_pred_idx) -> _EdgeArrays:
+    """Put one query edge's matches in query direction, for joining.
 
     A match found through an inverse lookup is stored object-to-subject, so
-    its ends are swapped back to the query's direction here.
+    its ends are swapped back to the query's direction here, and its
+    predicate code becomes an index into the paths' own vocabulary
+    (*get_pred_idx*).
 
     >>> vocab = {}
     >>> arrays = _edge_arrays(
-    ...     [(1, "biolink:treats", 2, False, 7), (3, "biolink:treated_by", 4, True, 8)],
+    ...     EdgeMatches.from_tuples(
+    ...         [(1, "biolink:treats", 2, False, 7),
+    ...          (3, "biolink:treated_by", 4, True, 8)]
+    ...     ),
     ...     lambda p: vocab.setdefault(p, len(vocab)),
     ... )
     >>> arrays.subj.tolist(), arrays.obj.tolist(), arrays.pred.tolist()
     ([1, 4], [2, 3], [0, 1])
     """
-    n = len(edge_matches)
-    if n == 0:
-        empty = np.empty(0, dtype=np.int32)
-        return _EdgeArrays(empty, empty, empty, np.empty(0, dtype=np.bool_), empty)
-    subj, preds, obj, via_inverse, fwd = zip(*edge_matches)
-    subj_arr = np.fromiter(subj, dtype=np.int32, count=n)
-    obj_arr = np.fromiter(obj, dtype=np.int32, count=n)
-    inv_arr = np.fromiter(via_inverse, dtype=np.bool_, count=n)
+    codes, inverse = np.unique(edge_matches.pred, return_inverse=True)
+    vocab_idx = np.array(
+        [get_pred_idx(edge_matches.predicates[code]) for code in codes.tolist()],
+        dtype=np.int32,
+    )
     return _EdgeArrays(
-        subj=np.where(inv_arr, obj_arr, subj_arr),
-        obj=np.where(inv_arr, subj_arr, obj_arr),
-        pred=np.fromiter((get_pred_idx(p) for p in preds), dtype=np.int32, count=n),
-        via_inverse=inv_arr,
-        fwd_edge_idx=np.fromiter(fwd, dtype=np.int32, count=n),
+        subj=edge_matches.query_subj,
+        obj=edge_matches.query_obj,
+        pred=vocab_idx[inverse],
+        via_inverse=edge_matches.via_inverse,
+        fwd_edge_idx=edge_matches.fwd_edge_idx,
     )
 
 
@@ -601,8 +609,7 @@ def _join(
     """Extend each path with every edge match whose key equals the path's key.
 
     Output rows come in path order and, within a path, in the edge matches'
-    original order.  When the output would exceed ``MAX_PATH_LIMIT`` it is
-    truncated to the first ``MAX_PATH_LIMIT`` rows of that order.
+    original order.
 
     Args:
         paths_nodes, paths_preds, paths_via_inverse, paths_fwd_edge_idx: The
@@ -616,6 +623,11 @@ def _join(
 
     Returns:
         The joined ``(nodes, preds, via_inverse, fwd_edge_idx)`` arrays.
+
+    Raises:
+        QueryTooLarge: The output would exceed ``MAX_PATH_LIMIT`` rows.  It
+            is counted before anything is allocated, so refusing costs
+            nothing.
     """
     logger = logger if logger is not None else logging.getLogger(__name__)
 
@@ -628,19 +640,11 @@ def _join(
 
     output_count = int(counts.sum())
     if MAX_PATH_LIMIT > 0 and output_count > MAX_PATH_LIMIT:
-        logger.warning(
-            "Truncating %s intermediate paths to %s",
-            f"{output_count:,}",
-            f"{MAX_PATH_LIMIT:,}",
+        raise QueryTooLarge(
+            f"Query too large: it would build {output_count:,} intermediate "
+            f"paths, over this server's limit of {MAX_PATH_LIMIT:,}. Narrow it "
+            "with more specific ids, categories or predicates."
         )
-        # Keep whole paths up to the limit, then part of the path that
-        # crosses it, then nothing.
-        ends = np.cumsum(counts)
-        cut = int(np.searchsorted(ends, MAX_PATH_LIMIT, side="left"))
-        counts = counts.copy()
-        counts[cut] = MAX_PATH_LIMIT - (int(ends[cut - 1]) if cut > 0 else 0)
-        counts[cut + 1 :] = 0
-        output_count = MAX_PATH_LIMIT
 
     # Output row -> (source path, matching edge)
     path_of_row = np.repeat(np.arange(len(path_keys)), counts)
@@ -715,3 +719,100 @@ def compute_join_order(query_graph, edge_results, edge_order):
         nodes_in_path.add(edge_info["object"])
 
     return join_order
+
+
+def _node_cache_from_records(
+    graph,
+    bmt,
+    lightweight,
+    unique_node_indices,
+    node_cache,
+    node_id_cache,
+    attributes_as_json: bool = False,
+) -> None:
+    """Fill the node caches from each node's record in the node store.
+
+    With *attributes_as_json*, a node's ``attributes`` is the JSON stored in
+    the node store (``bytes``) where it is stored that way; see
+    :func:`gandalf.trapi.node_attributes`.
+    """
+
+    # Fetch all node properties and IDs in two single-transaction batch
+    # reads (sorted for B-tree locality) instead of one LMDB lookup per
+    # node.  For result sets with hundreds of thousands of unique nodes
+    # this collapses ~N transactions into 2.
+    props_batch = graph.get_all_node_properties_batch(
+        unique_node_indices, attributes_as_json=attributes_as_json
+    )
+    id_batch = graph.get_node_ids_batch(unique_node_indices)
+
+    # Nodes share a few dozen distinct category lists, and resolving the
+    # most specific one costs a BMT call per category, so resolve each
+    # distinct list once.
+    specific_categories: dict[tuple, list] = {}
+    for node_idx in unique_node_indices:
+        # pop (not get) so each property dict is freed as it is consumed,
+        # avoiding a transient 2x peak alongside node_cache.
+        all_props = props_batch.pop(int(node_idx), {})
+        # TRAPI 2.0 admits no nulls and requires at least one category on
+        # every Node, so a missing name yields no "name" key and a node
+        # with no stored category falls back to NamedThing.  (Node
+        # attributes may legitimately be an empty list.)
+        node_props: NodeDict
+        if lightweight and bmt is not None:
+            categories = tuple(all_props.get("categories", []))
+            specific = specific_categories.get(categories)
+            if specific is None:
+                specific = _get_most_specific_category(list(categories), bmt)
+                specific_categories[categories] = specific
+            # A list of its own per node, so no response code that
+            # edits one node's categories can reach another's.
+            node_props = {"categories": list(specific)}
+            name = all_props.get("name")
+            if name is not None:
+                node_props["name"] = name
+        else:
+            node_props = cast("NodeDict", all_props.copy())
+            if node_props.get("name") is None:
+                node_props.pop("name", None)
+            if "attributes" not in node_props:
+                node_props["attributes"] = []
+        node_cache[node_idx] = ensure_node_category(node_props)
+        node_id_cache[node_idx] = id_batch.get(int(node_idx))
+
+
+def _dehydrated_node_cache(
+    graph,
+    bmt,
+    unique_node_indices,
+    name_store,
+    category_index,
+    node_cache,
+    node_id_cache,
+) -> None:
+    """Fill the node caches of a dehydrated response without node records.
+
+    What :func:`_node_cache_from_records` builds in lightweight mode -- each
+    node's most specific categories and its name -- read from the graph's
+    memory-mapped names and category index instead of decoding each node's
+    whole record.  The most specific categories of each distinct category
+    list are resolved once per graph (``graph.most_specific_categories``).
+    """
+    names = name_store.get_batch(unique_node_indices)
+    id_batch = graph.get_node_ids_batch(unique_node_indices)
+    category_sets = category_index.category_sets
+    set_of_node = category_index.set_of_node[unique_node_indices].tolist()
+    specific_of = graph.most_specific_categories(bmt)
+    for node_idx, set_idx in zip(unique_node_indices, set_of_node):
+        specific = specific_of.get(set_idx)
+        if specific is None:
+            specific = _get_most_specific_category(list(category_sets[set_idx]), bmt)
+            specific_of[set_idx] = specific
+        # A list of its own per node, so no response code that edits one
+        # node's categories can reach another's.
+        node_props: NodeDict = {"categories": list(specific)}
+        name = names.get(int(node_idx))
+        if name is not None:
+            node_props["name"] = name
+        node_cache[node_idx] = ensure_node_category(node_props)
+        node_id_cache[node_idx] = id_batch.get(int(node_idx))

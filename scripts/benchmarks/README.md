@@ -5,6 +5,7 @@
 | `bench_lookup.py` | `lookup()` in-process: per-query wall time, per-stage breakdown, peak allocation, and a results fingerprint. Use this to track the effect of a code change. |
 | `fast_path_ab.py` | Whether `_build_response`'s single-path fast path leaves a response byte-identical (including key order) on a given graph and query set, how many results take it, and how much faster it builds them. |
 | `lookup_breakdown.py` | Where one lookup's time and memory go: pipeline stages, then `_build_response` statement by statement, serialization, garbage collection, and the size of each part of the response. Use this to decide what to optimize next. |
+| `edge_id_memory.py` | What holding every edge's ID costs in memory (private per worker vs shared page cache) and in batch-lookup time, for the edge-ID store against LMDB, a RAM copy, and a Python list. Reads the IDs of a built graph, or makes them up. |
 | `generate_queries.py` | Builds a query set for any graph, spread across result-size tiers from under 100 results to over a million. |
 | `profile_query.py` | One query against a running server, end to end (includes serialization and transport). |
 | `run_benchmark.py` | The shared query set against deployed Gandalf / Retriever instances. |
@@ -37,12 +38,19 @@ python scripts/benchmarks/bench_lookup.py compare \
 The query file holds either one TRAPI request body or a JSON list of them,
 the same JSON you would POST to `/query`.  Like the server, the benchmark
 scripts ask `lookup()` for edge attributes as their stored JSON
-(`attributes_as_json`) and for single-path results written as JSON
+(`attributes_as_json`) and for plain results written as JSON
 (`results_as_json`), and the serialization they time includes turning them
 into orjson Fragments; results are counted and fingerprinted through
 `gandalf.trapi.response_results`. An optional top-level `"name"` key
 labels a query in the report. `parameters` (`subclass`, `subclass_depth`,
 `dehydrated`, `filter_config`) are applied exactly as the server applies them.
+
+Both `bench_lookup.py` and `lookup_breakdown.py` refuse a query whose joins
+exceed `--path-cap` intermediate paths, 5,000,000 by default: the cap
+`generate_queries.py` probes with, so every query it kept runs to the end.
+The server's own limit is `GANDALF_MAX_PATH_LIMIT` (200,000 unless set); pass
+that as `--path-cap` to measure what the server would do.  A refused query
+returns no results, and both scripts say so rather than report it as empty.
 
 ### What each run does
 

@@ -73,6 +73,8 @@ from typing_extensions import NotRequired, TypedDict
 
 from gandalf.biolink import NAMED_THING
 from gandalf.config import settings
+from gandalf.logging_config import log_timestamp
+from gandalf.memory import rss_anon_kb
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,14 @@ SCHEMA_VERSION = "2.0.0"
 
 class QueryTimeout(Exception):
     """Raised when a query exceeds the client's ``parameters.timeout`` budget."""
+
+
+class QueryTooLarge(Exception):
+    """Raised when a query outgrows ``max_path_limit`` or ``query_memory_limit_mb``.
+
+    The query is refused rather than answered with a truncated result set:
+    a client cannot tell which results a truncation dropped.
+    """
 
 
 class TimeoutNotSatisfiable(ValueError):
@@ -146,11 +156,20 @@ def resolve_timeout(parameters: Optional[QueryParametersDict]) -> Optional[float
     return requested
 
 
-class Deadline:
-    """A wall-clock budget for one query, checked at coarse stage boundaries.
+#: Seconds between two readings of the process's memory by one Deadline.
+_MEMORY_CHECK_SECONDS = 0.25
 
-    An instance with no budget is falsy and :meth:`check` is a no-op, so the
-    unlimited path costs nothing.
+
+class Deadline:
+    """One query's limits: a wall-clock budget and the server's memory ceiling.
+
+    Checked at stage boundaries, on every step of an edge traversal and
+    every few thousand results.  An instance with neither limit is falsy and
+    :meth:`check` is a no-op, so the unlimited path costs nothing.
+
+    The memory ceiling is ``settings.query_memory_limit_mb``, read when the
+    instance is made, against the process's anonymous RSS: a query that
+    takes the process past it is refused with :class:`QueryTooLarge`.
 
     Examples:
         >>> bool(Deadline(None))
@@ -163,14 +182,39 @@ class Deadline:
         gandalf.trapi.QueryTimeout: query exceeded the 1e-07s timeout during qedge
     """
 
-    __slots__ = ("budget", "_start")
+    __slots__ = ("budget", "memory_limit_kb", "_start", "_memory_checked")
 
     def __init__(self, budget: Optional[float]):
         self.budget = budget
+        self.memory_limit_kb = max(settings.query_memory_limit_mb, 0) * 1024
         self._start = time.monotonic()
+        self._memory_checked = self._start
+
+    @classmethod
+    def started_ago(cls, budget: Optional[float], elapsed: float) -> "Deadline":
+        """A deadline whose clock started *elapsed* seconds ago.
+
+        A queued query's budget runs from the moment the server accepted it,
+        not from when a worker picks it up, so the worker rebuilds the
+        deadline with the time already spent waiting.
+
+        Examples:
+            >>> d = Deadline.started_ago(30.0, 10.0)
+            >>> d.budget
+            30.0
+            >>> 9.9 < d.elapsed < 10.5
+            True
+            >>> Deadline.started_ago(1.0, 2.0).expired
+            True
+            >>> bool(Deadline.started_ago(None, 100.0))
+            False
+        """
+        deadline = cls(budget)
+        deadline._start -= elapsed
+        return deadline
 
     def __bool__(self) -> bool:
-        return self.budget is not None
+        return self.budget is not None or self.memory_limit_kb > 0
 
     @property
     def elapsed(self) -> float:
@@ -183,44 +227,58 @@ class Deadline:
         return self.budget is not None and self.elapsed > self.budget
 
     def check(self, stage: str) -> None:
-        """Raise :class:`QueryTimeout` if the budget has been spent.
+        """Raise if the query has run out of time or taken too much memory.
+
+        Memory is read at most every ``_MEMORY_CHECK_SECONDS``, so checking
+        often stays cheap.
 
         Args:
             stage: What the query was doing, named in the error and the log.
+
+        Raises:
+            QueryTimeout: The time budget has been spent.
+            QueryTooLarge: The process is over ``query_memory_limit_mb``.
         """
         if self.expired:
             raise QueryTimeout(
                 f"query exceeded the {self.budget}s timeout during {stage}"
             )
+        if self.memory_limit_kb <= 0:
+            return
+        now = time.monotonic()
+        if now - self._memory_checked < _MEMORY_CHECK_SECONDS:
+            return
+        self._memory_checked = now
+        used_kb = rss_anon_kb()
+        if used_kb > self.memory_limit_kb:
+            raise QueryTooLarge(
+                f"Query too large: it took this server to {used_kb // 1024:,} MB "
+                f"of memory during {stage}, over its limit of "
+                f"{self.memory_limit_kb // 1024:,} MB. Narrow it with more "
+                "specific ids, categories or predicates."
+            )
 
 
-def data_release_versions() -> dict:
-    """Return the configured source-data versions for ``Response.data_release_versions``.
+def data_release_versions(graph: Any = None) -> dict:
+    """Return the graph's source-data version for ``Response.data_release_versions``.
 
-    Read from the ``GANDALF_DATA_RELEASE_VERSIONS`` environment variable as a
-    JSON object mapping a source name to its release version, e.g.
-    ``{"translator_kg": "2026_06_21"}``.  Returns an empty dict when unset or
-    unparseable, in which case the Response omits the property (TRAPI 2.0
-    requires at least one entry when it is present).
+    Read from ``graph.graph_metadata["version"]`` (the graph directory's
+    ``graph-metadata.json``) and keyed by this server's infores.  Returns an
+    empty dict when there is no graph, no metadata or no version, in which
+    case the Response omits the property (TRAPI 2.0 requires at least one
+    entry when it is present).
+
+    Examples:
+        >>> data_release_versions(None)
+        {}
     """
-    raw = settings.data_release_versions
-    if not raw:
+    metadata = getattr(graph, "graph_metadata", None)
+    if not isinstance(metadata, dict):
         return {}
-    try:
-        parsed = orjson.loads(raw)
-    except orjson.JSONDecodeError:
-        logger.warning(
-            "GANDALF_DATA_RELEASE_VERSIONS is not valid JSON; "
-            "omitting data_release_versions from responses"
-        )
+    version = metadata.get("version")
+    if version is None or version == "":
         return {}
-    if not isinstance(parsed, dict) or not parsed:
-        logger.warning(
-            "GANDALF_DATA_RELEASE_VERSIONS must be a non-empty JSON object "
-            "mapping source name to version; omitting data_release_versions"
-        )
-        return {}
-    return {str(name): str(version) for name, version in parsed.items()}
+    return {settings.infores: str(version)}
 
 
 class GandalfParametersDict(QueryParametersDict):
@@ -235,7 +293,10 @@ class GandalfParametersDict(QueryParametersDict):
 
     subclass: NotRequired[bool]
     subclass_depth: NotRequired[int]
+    subclass_qnodes: NotRequired[list[str]]
     dehydrated: NotRequired[bool]
+    pairs: NotRequired[list[list[str]]]
+    exclude_results: NotRequired[bool]
     rehydrate: NotRequired[bool]
     filter_config: NotRequired[dict[str, Any]]
     annotator_config: NotRequired[dict[str, Any]]
@@ -286,6 +347,32 @@ def edge_attributes(edge: Any) -> list:
     return attributes if attributes is not None else []
 
 
+def node_attributes(node: Any) -> list:
+    """A node's attributes as a list, decoding them in place if they are
+    still the JSON stored in the graph, so the caller may change the list.
+
+    The node counterpart of :func:`edge_attributes`: a full response built
+    for the server carries each node's attributes as the ``bytes`` of the
+    JSON array in the node store.  A response annotator that reads or adds
+    node attributes calls this first.
+
+    >>> node = {"attributes": b'[{"attribute_type_id": "biolink:x"}]'}
+    >>> node_attributes(node).append({"attribute_type_id": "biolink:y"})
+    >>> node["attributes"]
+    [{'attribute_type_id': 'biolink:x'}, {'attribute_type_id': 'biolink:y'}]
+    >>> node = {}
+    >>> node_attributes(node).append(1)  # none yet: attached, so it sticks
+    >>> node
+    {'attributes': [1]}
+    """
+    attributes = node.get("attributes")
+    if type(attributes) is bytes:
+        attributes = node["attributes"] = orjson.loads(attributes)
+    elif attributes is None:
+        attributes = node["attributes"] = []
+    return cast(list, attributes)
+
+
 def response_results(response: Any) -> list:
     """A response's results as a list of Result dicts, decoding in place any
     still written as JSON, so the caller may read and change them.
@@ -325,8 +412,8 @@ def response_results(response: Any) -> list:
 def to_fragments(response: Any) -> None:
     """Hand everything still stored as JSON in a response to orjson as
     :class:`orjson.Fragment`, in place: results written as JSON (see
-    :func:`response_results`) and edge attributes (see
-    :func:`edge_attributes`).
+    :func:`response_results`) and edge and node attributes (see
+    :func:`edge_attributes`, :func:`node_attributes`).
 
     The last step before serializing: orjson copies a Fragment's bytes into
     its output as they are, where going through a ``default`` hook per entry
@@ -340,11 +427,12 @@ def to_fragments(response: Any) -> None:
     for i, entry in enumerate(results):
         if type(entry) is bytes:
             results[i] = fragment(entry)
-    edges = (message.get("knowledge_graph") or {}).get("edges") or {}
-    for edge in edges.values():
-        attributes = edge.get("attributes")
-        if type(attributes) is bytes:
-            edge["attributes"] = fragment(attributes)
+    knowledge_graph = message.get("knowledge_graph") or {}
+    for elements in (knowledge_graph.get("edges"), knowledge_graph.get("nodes")):
+        for element in (elements or {}).values():
+            attributes = element.get("attributes")
+            if type(attributes) is bytes:
+                element["attributes"] = fragment(attributes)
 
 
 class InFlightEdge(TypedDict):
@@ -486,6 +574,76 @@ def ensure_node_category(node: NodeDict) -> NodeDict:
     return node
 
 
+def split_source_record_urls(
+    sources: list[RetrievalSourceDict],
+) -> tuple[list[RetrievalSourceDict], list[tuple[int, list[str]]]]:
+    """Separate an edge's ``source_record_urls`` from the rest of its sources.
+
+    Resource ids, roles and upstream lists repeat across millions of edges
+    and are interned once each; a record URL names one edge's row at its
+    source, so it is unique per edge and would make every interned source
+    list unique too (2.8 GB of private memory on the Translator graph).  The
+    loader keeps the URLs in the cold store and :func:`with_source_record_urls`
+    puts them back when a full response is built.
+
+    Returns:
+        The sources without their URLs (new dicts where a key was dropped,
+        the same dicts otherwise), and ``(position, urls)`` pairs for the
+        sources that had any.
+
+    Examples:
+        >>> hot, urls = split_source_record_urls([
+        ...     {"resource_id": "infores:a", "resource_role": "primary_knowledge_source",
+        ...      "source_record_urls": ["https://a/1"]},
+        ...     {"resource_id": "infores:b", "resource_role": "aggregator_knowledge_source"},
+        ... ])
+        >>> hot
+        [{'resource_id': 'infores:a', 'resource_role': 'primary_knowledge_source'}, {'resource_id': 'infores:b', 'resource_role': 'aggregator_knowledge_source'}]
+        >>> urls
+        [(0, ['https://a/1'])]
+        >>> split_source_record_urls(hot)[1]
+        []
+    """
+    hot: list[RetrievalSourceDict] = []
+    urls: list[tuple[int, list[str]]] = []
+    for position, source in enumerate(sources):
+        record_urls = source.get("source_record_urls")
+        if record_urls:
+            urls.append((position, list(record_urls)))
+            stripped = cast(
+                RetrievalSourceDict,
+                {k: v for k, v in source.items() if k != "source_record_urls"},
+            )
+            hot.append(stripped)
+        else:
+            hot.append(source)
+    return hot, urls
+
+
+def with_source_record_urls(
+    sources: list[RetrievalSourceDict], urls: list
+) -> list[RetrievalSourceDict]:
+    """The interned sources with an edge's record URLs put back.
+
+    A new list: the interned dicts are shared by every edge with the same
+    sources and must never be changed in place.  The key goes last, where
+    the loader had it, so a response is byte-identical to one served from a
+    graph that kept the URLs in the pool.
+
+    Examples:
+        >>> with_source_record_urls(
+        ...     [{"resource_id": "infores:a", "resource_role": "primary_knowledge_source"}],
+        ...     [[0, ["https://a/1"]]])
+        [{'resource_id': 'infores:a', 'resource_role': 'primary_knowledge_source', 'source_record_urls': ['https://a/1']}]
+    """
+    merged = list(sources)
+    for position, record_urls in urls:
+        source = dict(merged[position])
+        source["source_record_urls"] = record_urls
+        merged[position] = cast(RetrievalSourceDict, source)
+    return merged
+
+
 def prune_retrieval_sources(
     sources: list[RetrievalSourceDict],
 ) -> list[RetrievalSourceDict]:
@@ -528,6 +686,7 @@ def finalize_response(
     request: Optional[QueryDict] = None,
     status: str = "Success",
     description: Optional[str] = None,
+    graph: Any = None,
 ) -> ResponseDict:
     """Stamp the TRAPI 2.0 Response envelope onto a response dict, in place.
 
@@ -541,6 +700,7 @@ def finalize_response(
         request: The originating request, read for its ``parameters``.
         status: A short status code for the outcome.
         description: A brief human-readable description of the outcome.
+        graph: The loaded graph, read for its metadata's data version.
 
     Returns:
         The same dict, now complete.
@@ -560,7 +720,7 @@ def finalize_response(
     response["schema_version"] = SCHEMA_VERSION
     response["biolink_version"] = settings.biolink_version
 
-    releases = data_release_versions()
+    releases = data_release_versions(graph)
     if releases:
         response["data_release_versions"] = releases
 
@@ -583,7 +743,10 @@ def finalize_response(
 
 
 def timeout_response(
-    query: QueryDict, deadline: Deadline, logs: list[LogEntryDict]
+    query: QueryDict,
+    deadline: Deadline,
+    logs: list[LogEntryDict],
+    graph: Any = None,
 ) -> ResponseDict:
     """Build the Response for a query that ran out of time.
 
@@ -596,6 +759,7 @@ def timeout_response(
         query: The original request dict.
         deadline: The exhausted deadline, read for its budget and elapsed time.
         logs: TRAPI LogEntry dicts collected before the timeout.
+        graph: The loaded graph, read for its metadata's data version.
 
     Returns:
         A complete TRAPI Response with ``status`` of ``Timeout``.
@@ -604,6 +768,75 @@ def timeout_response(
         f"Query exceeded the requested timeout of {deadline.budget}s "
         f"after {deadline.elapsed:.1f}s."
     )
+    response: ResponseDict = {"message": _empty_message(query), "logs": logs}
+    return finalize_response(
+        response, query, status="Timeout", description=description, graph=graph
+    )
+
+
+def too_large_response(
+    query: QueryDict,
+    description: str,
+    logs: list[LogEntryDict],
+    graph: Any = None,
+) -> ResponseDict:
+    """Build the Response for a query refused for building too many paths.
+
+    The shape of :func:`timeout_response`, with a ``status`` of
+    ``QueryTooLarge``: the query graph echoed back, no results (never a
+    truncated set), and the logs collected so far.
+
+    Args:
+        query: The original request dict.
+        description: Why it was refused, from the :class:`QueryTooLarge`.
+        logs: TRAPI LogEntry dicts collected before the refusal.
+        graph: The loaded graph, read for its metadata's data version.
+
+    Returns:
+        A complete TRAPI Response with ``status`` of ``QueryTooLarge``.
+    """
+    response: ResponseDict = {"message": _empty_message(query), "logs": logs}
+    return finalize_response(
+        response, query, status="QueryTooLarge", description=description, graph=graph
+    )
+
+
+def error_response(
+    query: QueryDict, description: str, graph: Any = None
+) -> ResponseDict:
+    """Build the Response for a query that failed outright.
+
+    The shape of :func:`timeout_response` with a ``status`` of ``Error``: the
+    query graph echoed back, no results, and one ERROR log entry carrying
+    *description*, so a client that only reads TRAPI (an async callback
+    receiver, say) learns what happened without an HTTP status to go on.
+
+    Args:
+        query: The original request dict.
+        description: What went wrong, in one sentence.
+        graph: The loaded graph, read for its metadata's data version.
+
+    Returns:
+        A complete TRAPI Response with ``status`` of ``Error``.
+
+    Examples:
+        >>> r = error_response({"message": {}}, "worker ran out of memory")
+        >>> r["status"], r["message"]["results"], r["logs"][0]["level"]
+        ('Error', [], 'ERROR')
+    """
+    log: LogEntryDict = {
+        "timestamp": log_timestamp(),
+        "level": "ERROR",
+        "message": description,
+    }
+    response: ResponseDict = {"message": _empty_message(query), "logs": [log]}
+    return finalize_response(
+        response, query, status="Error", description=description, graph=graph
+    )
+
+
+def _empty_message(query: QueryDict) -> MessageDict:
+    """A Message with no results that echoes the request's query graph."""
     message: MessageDict = {
         "knowledge_graph": KnowledgeGraphDict(nodes={}, edges={}),
         "results": [],
@@ -615,6 +848,4 @@ def timeout_response(
     query_graph = incoming.get("query_graph") if incoming else None
     if query_graph is not None:
         message["query_graph"] = query_graph
-
-    response: ResponseDict = {"message": message, "logs": logs}
-    return finalize_response(response, query, status="Timeout", description=description)
+    return message

@@ -8,10 +8,16 @@ knowledge graph's key order -- whatever the block size.
 
 import importlib
 
+import asyncio
+
 import orjson
 import pytest
 
-from tests.search_fixtures import graph  # noqa: F401
+import gandalf.execute as gandalf_execute
+
+from gandalf.execute import orjson_default
+
+from tests.search_fixtures import bare_request, graph  # noqa: F401
 from tests.test_single_path_fast_path import (  # noqa: F401
     DIABETES,
     HYPOGLYCEMIA,
@@ -27,6 +33,7 @@ from tests.test_single_path_fast_path import (  # noqa: F401
     multi_child_graph,
 )
 
+from gandalf.edge_id_store import EdgeIdStore
 from gandalf.search import lookup
 from gandalf.trapi import response_results, to_fragments
 
@@ -165,9 +172,47 @@ def test_same_bytes_with_sibling_subclasses(
 def test_mixed_results_keep_their_order(monkeypatch, graph, bmt):  # noqa: F811
     """Written results and dict results interleave in the list, in order."""
     monkeypatch.setattr(lookup_module, "_RESULTS_BLOCK", 4096)
+    # Multi-path results to the loop, so this query mixes the two kinds.
+    monkeypatch.setattr(lookup_module, "_MULTI_PATH_JSON", False)
     response = lookup(graph, TWO_HOP_MIXED, bmt=bmt, results_as_json=True)
     kinds = [type(r) for r in response["message"]["results"]]
     assert bytes in kinds and dict in kinds
+
+
+@pytest.mark.parametrize("multi_path_json", [False, True])
+@pytest.mark.parametrize("block", [1, 4096])
+@pytest.mark.parametrize("dehydrated", [False, True])
+@pytest.mark.parametrize("subclass", [False, True])
+@pytest.mark.parametrize("name", list(QUERIES))
+def test_same_bytes_with_and_without_multi_path_json(
+    monkeypatch, graph, bmt, name, subclass, dehydrated, block, multi_path_json
+):  # noqa: F811
+    """Writing multi-path results as JSON changes nothing, either way."""
+    monkeypatch.setattr(lookup_module, "_MULTI_PATH_JSON", multi_path_json)
+    _check(
+        monkeypatch,
+        graph,
+        QUERIES[name],
+        bmt,
+        block,
+        subclass=subclass,
+        dehydrated=dehydrated,
+    )
+
+
+def test_multi_path_results_are_written_as_json(monkeypatch, graph, bmt):  # noqa: F811
+    """A multi-path result needing no inferred edge is written, not built."""
+    written = _check(monkeypatch, graph, TWO_HOP_MIXED, bmt, 4096)
+    response = lookup(
+        graph, TWO_HOP_MIXED, bmt=bmt, results_as_json=True, attributes_as_json=True
+    )
+    assert all(type(r) is bytes for r in response["message"]["results"])
+    bindings = [
+        len(binding["ids"])
+        for result in response_results(response)
+        for binding in result["analyses"][0]["edge_bindings"].values()
+    ]
+    assert written and max(bindings) > 1, "the query should have a multi-path result"
 
 
 # ---------------------------------------------------------------------------
@@ -189,16 +234,23 @@ def counting_uuids(monkeypatch):
     return reset
 
 
+def _with_ids(monkeypatch, graph, change) -> None:  # noqa: F811
+    """Give *graph* an edge-ID store holding ``change(edge_index, id)`` for
+    every edge."""
+    store = graph.edge_id_store
+    ids = [change(i, store.get(i)) for i in range(len(store))]
+    monkeypatch.setattr(graph, "edge_id_store", EdgeIdStore.from_ids(ids))
+
+
+def _query_edge_ids(response: dict) -> set:
+    """The original IDs of the edges a response's knowledge graph holds."""
+    return set(response["message"]["knowledge_graph"]["edges"])
+
+
 def test_edges_without_ids(monkeypatch, graph, bmt, counting_uuids):  # noqa: F811
     """An edge without an ID gets a fresh one per result, so its results go
     to the loop; the others are still written as JSON."""
-    get_ids = graph.get_edge_ids_batch
-
-    def some_missing(indices):
-        ids = get_ids(indices)
-        return {idx: eid for idx, eid in ids.items() if idx % 2}
-
-    monkeypatch.setattr(graph, "get_edge_ids_batch", some_missing)
+    _with_ids(monkeypatch, graph, lambda i, eid: eid if i % 2 else None)
     query = QUERIES["batch"]
     counting_uuids()
     reference = lookup(graph, query, bmt=bmt, attributes_as_json=True)
@@ -215,16 +267,10 @@ def test_shared_edge_ids_fall_back_to_dicts(monkeypatch, graph, bmt):  # noqa: F
     """Two edges under one ID would share a KG entry: every result is then
     built by the loop, as without results_as_json.  The two need not both be
     in results that could be written as JSON."""
-    get_ids = graph.get_edge_ids_batch
-
-    def shared(indices):
-        return {
-            idx: "shared" if i < 2 else eid
-            for i, (idx, eid) in enumerate(get_ids(indices).items())
-        }
-
-    monkeypatch.setattr(graph, "get_edge_ids_batch", shared)
     query = QUERIES["batch"]
+    used = sorted(_query_edge_ids(lookup(graph, query, bmt=bmt)))
+    _with_ids(monkeypatch, graph, lambda i, eid: used[0] if eid == used[1] else eid)
+    assert not graph.edge_id_store.unique
     reference = lookup(graph, query, bmt=bmt, attributes_as_json=True)
     response = lookup(
         graph, query, bmt=bmt, attributes_as_json=True, results_as_json=True
@@ -233,9 +279,30 @@ def test_shared_edge_ids_fall_back_to_dicts(monkeypatch, graph, bmt):  # noqa: F
     assert _served(response) == _served(reference)
 
 
-# ---------------------------------------------------------------------------
-# Reading results: response_results, and the server
-# ---------------------------------------------------------------------------
+def test_ids_shared_outside_the_query_keep_json(monkeypatch, graph, bmt):  # noqa: F811
+    """A graph whose IDs are not all unique still writes JSON for a query
+    whose own edges' IDs are."""
+    query = QUERIES["batch"]
+
+    def kinds() -> list:
+        response = lookup(
+            graph, query, bmt=bmt, attributes_as_json=True, results_as_json=True
+        )
+        return [type(r) for r in response["message"]["results"]]
+
+    unique_kinds = kinds()
+    assert bytes in unique_kinds
+    used = _query_edge_ids(lookup(graph, query, bmt=bmt))
+    every_id = {graph.get_edge_id(i) for i in range(len(graph.fwd_targets))}
+    others = sorted(every_id - used)
+    _with_ids(monkeypatch, graph, lambda i, eid: others[0] if eid == others[1] else eid)
+    assert not graph.edge_id_store.unique
+    assert kinds() == unique_kinds
+    reference = lookup(graph, query, bmt=bmt, attributes_as_json=True)
+    response = lookup(
+        graph, query, bmt=bmt, attributes_as_json=True, results_as_json=True
+    )
+    assert _served(response) == _served(reference)
 
 
 def test_response_results_decodes_in_place(graph, bmt):  # noqa: F811
@@ -267,7 +334,9 @@ def server(graph, bmt, monkeypatch):  # noqa: F811
 
 
 def test_server_serves_the_same_bytes(server, graph, bmt):  # noqa: F811
-    rendered = server.sync_lookup(request=dict(TWO_HOP_MIXED), profile=None)
+    rendered = asyncio.run(
+        server.sync_lookup(bare_request(), body=dict(TWO_HOP_MIXED), profile=None)
+    )
     served = orjson.dumps(orjson.loads(rendered.body)["message"])
     reference = lookup(graph, TWO_HOP_MIXED, bmt=bmt)
     assert served == orjson.dumps(reference["message"])
@@ -281,9 +350,9 @@ def test_server_annotators_read_results(server, monkeypatch):
             seen.append(type(result))
             result["analyses"][0]["score"] = 0.5
 
-    monkeypatch.setattr(server, "annotate_response", annotate)
+    monkeypatch.setattr(gandalf_execute, "annotate_response", annotate)
     query = dict(TWO_HOP_MIXED, parameters={"annotator_config": {"any": {}}})
-    rendered = server.sync_lookup(request=query, profile=None)
+    rendered = asyncio.run(server.sync_lookup(bare_request(), body=query, profile=None))
     assert seen and set(seen) == {dict}
     results = orjson.loads(rendered.body)["message"]["results"]
     assert len(results) == len(seen)
@@ -292,11 +361,13 @@ def test_server_annotators_read_results(server, monkeypatch):
 
 def test_validating_server_gets_result_dicts(server, monkeypatch):
     monkeypatch.setattr(server, "_validate", True)
-    response = server.sync_lookup(request=dict(TWO_HOP_MIXED), profile=None)
+    response = asyncio.run(
+        server.sync_lookup(bare_request(), body=dict(TWO_HOP_MIXED), profile=None)
+    )
     assert all(type(r) is dict for r in response["message"]["results"])
 
 
 def test_server_default_serializes_a_stray_block(server):
     block = b'{"node_bindings":{}},{"node_bindings":{}}'
-    data = orjson.dumps({"results": [block]}, default=server._orjson_default)
+    data = orjson.dumps({"results": [block]}, default=orjson_default)
     assert data == b'{"results":[{"node_bindings":{}},{"node_bindings":{}}]}'

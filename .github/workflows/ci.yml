@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, devel]
   pull_request:
-    branches: [main]
+    branches: [main, devel]
 
 jobs:
   lint:
@@ -47,3 +47,23 @@ jobs:
           pip install -e ".[dev,server]"
           pip install mypy
       - run: mypy gandalf/ --ignore-missing-imports
+
+  queue:
+    # The Redis-backed queue and worker tests (tests/test_queue_redis.py),
+    # deselected from the default run by their `integration` marker.  They
+    # start their own redis-server (the outage test stops and restarts one),
+    # so the runner needs the binary rather than a service container.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install redis-server
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - name: Install dependencies
+        run: |
+          pip install -U pip setuptools wheel
+          pip install -e ".[dev,server]"
+      - name: Run queue tests
+        run: python -m pytest -m integration tests/test_queue_redis.py -q

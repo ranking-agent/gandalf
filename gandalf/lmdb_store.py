@@ -144,6 +144,23 @@ class LMDBPropertyStore:
                     results[idx] = {"attributes": orjson.loads(val)}
         return results
 
+    def get_attributes_batch(self, edge_indices):
+        """Each edge's decoded attributes list, in the order given.
+
+        One read transaction for the whole batch, where calling :meth:`get`
+        per edge opens one each.  An edge with no stored detail gets ``[]``.
+
+        Returns:
+            A list parallel to *edge_indices*.
+        """
+        out = []
+        with self._env.begin(buffers=True) as txn:
+            get = txn.get
+            for idx in edge_indices:
+                val = get(_encode_key(int(idx)))
+                out.append([] if val is None else orjson.loads(val))
+        return out
+
     def get_json_batch(self, edge_indices):
         """Each edge's attributes as the stored JSON bytes, undecoded.
 
@@ -240,7 +257,12 @@ class LMDBPropertyStore:
 
     @staticmethod
     def build_sorted(
-        db_path, temp_db_path, sort_permutation, num_edges, commit_every=50_000
+        db_path,
+        temp_db_path,
+        sort_permutation,
+        num_edges,
+        commit_every=50_000,
+        sparse=False,
     ):
         """Rewrite a temp LMDB in CSR-sorted order to produce the final store.
 
@@ -256,6 +278,8 @@ class LMDBPropertyStore:
             sort_permutation: numpy array where sort_permutation[csr_pos] = original_line_idx.
             num_edges: Total number of edges.
             commit_every: Commit transaction every N edges.
+            sparse: The temp store holds only some edges; the others are
+                left out of the final store rather than being an error.
 
         Returns:
             LMDBPropertyStore opened in read-only mode.
@@ -293,6 +317,8 @@ class LMDBPropertyStore:
                 original_idx = int(sort_permutation[csr_pos])
                 temp_key = _encode_key(original_idx)
                 val = temp_txn.get(temp_key)
+                if val is None and sparse:
+                    continue
 
                 final_key = _encode_key(csr_pos)
                 final_txn = _put_with_resize(

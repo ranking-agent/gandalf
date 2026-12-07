@@ -4,7 +4,6 @@ import json
 import logging
 import pickle
 import shutil
-import struct
 import time
 from pathlib import Path
 from typing import Literal, Optional, Union
@@ -13,7 +12,22 @@ import orjson
 import numpy as np
 
 from gandalf.config import settings
+from gandalf.edge_id_store import (
+    EDGE_IDS_FORMAT,
+    OFFSETS_FILE,
+    EdgeIdStore,
+    NodeIdStore,
+    NodeNameStore,
+)
+from gandalf.memory import MemoryLedger
 from gandalf.lmdb_store import EDGE_ATTRIBUTES_FORMAT, LMDBPropertyStore
+from gandalf.node_categories import METADATA_KEY as NODE_CATEGORY_SETS_KEY
+from gandalf.node_categories import NODE_SETS_FILE, NodeCategoryIndex
+from gandalf.attribute_columns import (
+    AttributeColumns,
+    edge_items_from_lmdb,
+    node_items_from_dict,
+)
 from gandalf.node_store import NodeStore
 
 logger = logging.getLogger(__name__)
@@ -42,6 +56,10 @@ def _load_npy(path: Path, mmap_mode: Literal["r+", "r", "w+", "c"] = "r") -> np.
 # AgentTypeEnum. TRAPI 2.0 requires knowledge_level and agent_type on every
 # Edge, so a source that omits them still has to serve something valid.
 NOT_PROVIDED = "not_provided"
+
+# Distinct interned source lists above which a load warns: the pools are
+# meant to hold a few thousand entries, not one per edge.
+_POOL_SIZE_WARNING = 200_000
 
 # Index width for the (knowledge_level, agent_type) pool. Both are small
 # Biolink enums, so the pool holds a few dozen pairs at most and int16 keeps
@@ -256,6 +274,45 @@ class EdgePropertyStore:
         """
         return int(self._quals_idx[idx]), int(self._sources_idx[idx])
 
+    def pool_index_arrays(
+        self, edge_idxes: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """:meth:`pool_indices` for many edges: two arrays parallel to them."""
+        return (
+            np.asarray(self._quals_idx[edge_idxes], dtype=np.int64),
+            np.asarray(self._sources_idx[edge_idxes], dtype=np.int64),
+        )
+
+    def pool_mask(self, field: str, edge_idxes: np.ndarray, test) -> np.ndarray:
+        """Whether each edge's interned *field* value passes *test*.
+
+        *test* runs once per distinct value among the edges -- a few thousand
+        at most, however many edges share them -- rather than once per edge.
+
+        Args:
+            field: ``"qualifiers"``, ``"sources"`` or ``"kl_at"`` (the
+                ``(knowledge_level, agent_type)`` pair).
+            edge_idxes: Forward-CSR positions of the edges to test.
+            test: ``value -> bool``, given the pool's own object (do not
+                change it).
+
+        Returns:
+            A boolean array parallel to *edge_idxes*.
+        """
+        indices, pool = {
+            "qualifiers": (self._quals_idx, self._quals_pool),
+            "sources": (self._sources_idx, self._sources_pool),
+            "kl_at": (self._kl_at_idx, self._kl_at_pool),
+        }[field]
+        codes, inverse = np.unique(indices[edge_idxes], return_inverse=True)
+        passed = np.fromiter(
+            (test(pool[code]) for code in codes.tolist()),
+            dtype=np.bool_,
+            count=len(codes),
+        )
+        mask: np.ndarray = passed[inverse]
+        return mask
+
     def get_kl_at(self, idx):
         """Get the ``(knowledge_level, agent_type)`` pair for an edge.
 
@@ -433,6 +490,10 @@ class CSRGraph:
     - Cold path (attributes, including publications): disk-backed LMDB (LMDBPropertyStore)
     """
 
+    #: What each stage of ``load_mmap`` cost in private memory; empty for a
+    #: graph built in memory.
+    load_memory: "MemoryLedger"
+
     def __init__(
         self,
         num_nodes,
@@ -475,17 +536,39 @@ class CSRGraph:
         # Node store (LMDB) — None when using in-memory dicts (build time)
         self.node_store = None
 
+        # Per-node category index — written by save_mmap, mapped by
+        # load_mmap; None for a graph still held in memory (its node
+        # properties may yet change) or saved before the index existed.
+        self.node_categories: Optional[NodeCategoryIndex] = None
+
+        # Columns of the attribute values filters read (see
+        # gandalf.attribute_columns) — written by save_mmap, mapped by
+        # load_mmap; None when absent, and filters then read the records.
+        self.attribute_columns: Optional[AttributeColumns] = None
+
+        # Node IDs by index as a memory-mapped blob, read when building a
+        # response — written by save_mmap, mapped by load_mmap; None when
+        # absent, and the node store's LMDB answers instead.
+        self.node_id_store: Optional[NodeIdStore] = None
+
+        # Node names by index, memory-mapped the same way; with the
+        # category index, a dehydrated response reads no node records.
+        self.node_name_store: Optional[NodeNameStore] = None
+
         # LMDB store (cold path) — set later by loader or load_mmap
         self.lmdb_store = None
 
         # Edge IDs from the original data — set later by loader or load_mmap
-        self.edge_ids = None
-        self._edge_ids_env = None
+        self.edge_id_store: Optional[EdgeIdStore] = None
 
         # Graph Metadata - set later by loader or load_mmap
         self.meta_kg = None
         self.sri_testing_data = None
         self.graph_metadata = None
+        self.load_memory = MemoryLedger()
+        # Per-edge source_record_urls, kept out of the interned source lists;
+        # None for a graph that has none (or kept them in the pool).
+        self.source_urls_store = None
 
         # Build both forward and reverse CSR structures
         logger.debug("Building forward CSR...")
@@ -758,6 +841,73 @@ class CSRGraph:
         keep = np.flatnonzero(mask[pred_ids])
         return keep + start, pred_ids[keep]
 
+    def edges_of(
+        self,
+        node_idxes: np.ndarray,
+        incoming: bool = False,
+        predicate_mask: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Every edge out of (or into) each of *node_idxes*, as parallel arrays.
+
+        The array form of :meth:`neighbors_with_properties` /
+        :meth:`incoming_neighbors_with_properties` for many nodes at once:
+        no Python object is made per edge, so a traversal costs a few array
+        operations whatever the nodes' degrees.
+
+        Args:
+            node_idxes: Node indices (an integer array).
+            incoming: Read each node's incoming edges rather than its
+                outgoing ones.
+            predicate_mask: Optional :meth:`predicate_mask`; edges whose
+                predicate it rejects are left out.
+
+        Returns:
+            ``(owner, other, pred_ids, fwd_edge_idx)``: for each edge, the
+            position in *node_idxes* of the node it was read from, the node
+            at its other end, its predicate id, and its forward-CSR position.
+            Edges come node by node in the order given, and in CSR order
+            within a node.
+        """
+        if incoming:
+            offsets, predicates = self.rev_offsets, self.rev_predicates
+        else:
+            offsets, predicates = self.fwd_offsets, self.fwd_predicates
+
+        if len(node_idxes) == 1:
+            # One node's edges are a slice: no index arrays over the edges
+            # the predicate mask is about to reject.
+            node_idx = int(node_idxes[0])
+            start, end = int(offsets[node_idx]), int(offsets[node_idx + 1])
+            positions, pred_ids = self._positions_with_predicates(
+                predicates, start, end, None, predicate_mask
+            )
+            owner = np.zeros(len(positions), dtype=np.int64)
+        else:
+            starts = offsets[node_idxes]
+            counts = offsets[node_idxes + 1] - starts
+            owner = np.repeat(np.arange(len(node_idxes)), counts)
+            # Each node's run of consecutive positions, laid end to end.
+            positions = np.arange(len(owner)) + np.repeat(
+                starts - (np.cumsum(counts) - counts), counts
+            )
+            pred_ids = predicates[positions]
+            if predicate_mask is not None:
+                keep = predicate_mask[pred_ids]
+                owner, positions, pred_ids = (
+                    owner[keep],
+                    positions[keep],
+                    pred_ids[keep],
+                )
+
+        if incoming:
+            return (
+                owner,
+                self.rev_sources[positions],
+                pred_ids,
+                self.rev_to_fwd[positions],
+            )
+        return owner, self.fwd_targets[positions], pred_ids, positions
+
     def neighbors_with_properties(
         self,
         node_idx: int,
@@ -995,29 +1145,18 @@ class CSRGraph:
     def get_edge_ids_batch(self, fwd_edge_indices):
         """Batch-fetch original edge IDs for many forward-CSR positions.
 
-        Returns dict mapping fwd_edge_idx -> edge ID string.  Reads from
-        the edge-ID LMDB in sorted index order for B-tree locality, or
-        from the in-memory list when the graph was loaded without LMDB.
+        Returns dict mapping fwd_edge_idx -> edge ID string, for the edges
+        that have one.
         """
-        if getattr(self, "_edge_ids_env", None) is not None:
-            results = {}
-            with self._edge_ids_env.begin(buffers=True) as txn:
-                for idx in sorted({int(i) for i in fwd_edge_indices}):
-                    val = txn.get(struct.pack(">I", idx))
-                    if val is not None:
-                        results[idx] = bytes(val).decode("utf-8")
-            return results
-        if self.edge_ids is not None:
-            return {int(i): self.edge_ids[int(i)] for i in fwd_edge_indices}
-        return {}
+        if self.edge_id_store is None:
+            return {}
+        return self.edge_id_store.get_batch(fwd_edge_indices)
 
     def get_edge_id(self, fwd_edge_idx):
         """Return the original edge ID for a forward-CSR position, or None."""
-        if getattr(self, "_edge_ids_env", None) is not None:
-            return self._load_edge_id_from_lmdb(self._edge_ids_env, int(fwd_edge_idx))
-        if self.edge_ids is not None:
-            return self.edge_ids[int(fwd_edge_idx)]
-        return None
+        if self.edge_id_store is None:
+            return None
+        return self.edge_id_store.get(int(fwd_edge_idx))
 
     def get_all_edges_between(
         self, src_idx, dst_idx, predicate_filter: Optional[list] = None
@@ -1053,15 +1192,19 @@ class CSRGraph:
             return self.node_store.get_properties(node_idx)
         return self.node_properties.get(node_idx, {})
 
-    def get_all_node_properties_batch(self, node_indices):
+    def get_all_node_properties_batch(self, node_indices, attributes_as_json=False):
         """Batch-fetch properties for many nodes in one LMDB transaction.
 
         Returns dict mapping node_idx -> properties dict.  Falls back to
         the in-memory node_properties dict when the graph was loaded
-        without a NodeStore.
+        without a NodeStore.  With *attributes_as_json*, each node's
+        ``attributes`` may be the JSON stored in the node store (``bytes``)
+        rather than a list (see ``NodeStore.get_batch``).
         """
         if self.node_store is not None:
-            return self.node_store.get_batch(node_indices)
+            return self.node_store.get_batch(
+                node_indices, attributes_as_json=attributes_as_json
+            )
         return {int(n): self.node_properties.get(int(n), {}) for n in node_indices}
 
     def get_node_ids_batch(self, node_indices):
@@ -1070,6 +1213,14 @@ class CSRGraph:
         Returns dict mapping node_idx -> node_id string.  Falls back to
         the in-memory idx_to_node_id dict when loaded without a NodeStore.
         """
+        node_id_store = getattr(self, "node_id_store", None)
+        if node_id_store is not None:
+            idx = (
+                node_indices
+                if isinstance(node_indices, np.ndarray)
+                else np.fromiter(node_indices, dtype=np.int64)
+            )
+            return node_id_store.get_batch(np.unique(idx))
         if self.node_store is not None:
             return self.node_store.get_node_ids_batch(node_indices)
         return {int(n): self.idx_to_node_id.get(int(n)) for n in node_indices}
@@ -1089,9 +1240,30 @@ class CSRGraph:
 
     def get_node_id(self, node_idx):
         """Convert internal index to original node ID"""
+        node_id_store = getattr(self, "node_id_store", None)
+        if node_id_store is not None:
+            if not 0 <= node_idx < len(node_id_store):
+                return None
+            return node_id_store.get(int(node_idx))
         if self.node_store is not None:
             return self.node_store.get_node_id(node_idx)
         return self.idx_to_node_id.get(node_idx)
+
+    def most_specific_categories(self, bmt) -> dict:
+        """Per-graph cache of each category list's most specific categories.
+
+        Keyed by index into ``node_categories.category_sets``, filled lazily
+        by the caller, and reset when a different *bmt* asks: the answer
+        depends on the Biolink model.  Resolving a list costs BMT calls, so
+        across queries each distinct list is resolved once, not once per
+        query.
+        """
+        cached = getattr(self, "_most_specific_categories", None)
+        if cached is None or cached[0] is not bmt:
+            cached = (bmt, {})
+            self._most_specific_categories: tuple = cached
+        table: dict = cached[1]
+        return table
 
     def get_predicate_stats(self):
         """Get statistics about predicate usage"""
@@ -1354,75 +1526,6 @@ class CSRGraph:
     # Serialization
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _save_edge_ids_lmdb(db_path, edge_ids, commit_every=50_000):
-        """Save edge IDs list to an LMDB file."""
-        import lmdb as _lmdb
-
-        db_path = Path(db_path)
-        if db_path.exists():
-            shutil.rmtree(db_path)
-        db_path.mkdir(parents=True, exist_ok=True)
-
-        _INITIAL = 4 * 1024 * 1024 * 1024  # 4 GB
-        env = _lmdb.open(
-            str(db_path),
-            map_size=_INITIAL,
-            readonly=False,
-            max_dbs=0,
-            readahead=False,
-        )
-        pending = []
-        txn = env.begin(write=True)
-        try:
-            for idx, eid in enumerate(edge_ids):
-                if eid is not None:
-                    key = struct.pack(">I", idx)
-                    val = (
-                        eid.encode("utf-8")
-                        if isinstance(eid, str)
-                        else str(eid).encode("utf-8")
-                    )
-                    try:
-                        txn.put(key, val)
-                        pending.append((key, val))
-                    except _lmdb.MapFullError:
-                        txn.abort()
-                        new_size = env.info()["map_size"] * 2
-                        env.set_mapsize(new_size)
-                        logger.warning(
-                            "    Edge IDs LMDB: map full, resized to %.0f GB",
-                            new_size / (1024**3),
-                        )
-                        txn = env.begin(write=True)
-                        for pk, pv in pending:
-                            txn.put(pk, pv)
-                        txn.put(key, val)
-                        pending.append((key, val))
-                if (idx + 1) % commit_every == 0:
-                    txn.commit()
-                    pending.clear()
-                    txn = env.begin(write=True)
-            txn.commit()
-        except BaseException:
-            txn.abort()
-            raise
-        finally:
-            env.close()
-        logger.debug(
-            "  Edge IDs LMDB: wrote %s entries to %s", f"{len(edge_ids):,}", db_path
-        )
-
-    @staticmethod
-    def _load_edge_id_from_lmdb(env, edge_idx):
-        """Look up a single edge ID from an LMDB environment."""
-        key = struct.pack(">I", edge_idx)
-        with env.begin(buffers=True) as txn:
-            val = txn.get(key)
-            if val is None:
-                return None
-            return bytes(val).decode("utf-8")
-
     def save_mmap(self, directory: Union[str, Path]):
         """Save graph in memory-mappable format for fast loading.
 
@@ -1447,16 +1550,7 @@ class CSRGraph:
         np.save(directory / "rev_offsets.npy", self.rev_offsets)
         np.save(directory / "rev_to_fwd.npy", self.rev_to_fwd)
 
-        # Save small metadata as pickle (predicates + num_nodes only)
-        metadata = {
-            "num_nodes": self.num_nodes,
-            "predicate_to_idx": self.predicate_to_idx,
-            "edge_attributes_format": EDGE_ATTRIBUTES_FORMAT,
-        }
-        with open(directory / "metadata.pkl", "wb") as f:
-            pickle.dump(metadata, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-        # Save node ID mappings and properties as LMDB
+        # Node ID mappings and properties, as they go into the node store
         node_id_to_idx = (
             dict(self.node_store.iter_id_to_idx())
             if isinstance(getattr(self, "node_store", None), NodeStore)
@@ -1467,6 +1561,57 @@ class CSRGraph:
             if isinstance(getattr(self, "node_store", None), NodeStore)
             else self.node_properties
         )
+
+        # Each node's categories as an index into the distinct category
+        # lists, so a traversal filters nodes by category without reading
+        # their records (see gandalf.node_categories)
+        node_categories = NodeCategoryIndex.build(self.num_nodes, node_properties)
+        node_categories.save(directory)
+
+        # The attribute values filters read, as memory-mapped columns
+        # (see gandalf.attribute_columns)
+        t_columns = time.perf_counter()
+        attribute_columns = AttributeColumns.build(
+            self.num_nodes,
+            node_items_from_dict(node_properties),
+            len(self.fwd_targets),
+            (
+                edge_items_from_lmdb(self.lmdb_store)
+                if self.lmdb_store is not None
+                else None
+            ),
+        )
+        columns_metadata = attribute_columns.save(directory)
+        node_id_store = NodeIdStore.from_id_map(node_id_to_idx, self.num_nodes)
+        node_id_store.save(directory)
+        columns_metadata.update(node_id_store.metadata())
+        node_name_store = NodeNameStore.from_names(
+            [node_properties.get(idx, {}).get("name") for idx in range(self.num_nodes)]
+        )
+        if node_name_store is not None:
+            node_name_store.save(directory)
+            columns_metadata.update(node_name_store.metadata())
+        logger.info(
+            "  Attribute columns: %.1f MB in %.1fs",
+            attribute_columns.nbytes() / 2**20,
+            time.perf_counter() - t_columns,
+        )
+
+        # Save small metadata as pickle (predicates + num_nodes only)
+        metadata = {
+            "num_nodes": self.num_nodes,
+            "predicate_to_idx": self.predicate_to_idx,
+            "edge_attributes_format": EDGE_ATTRIBUTES_FORMAT,
+            "edge_ids_format": EDGE_IDS_FORMAT,
+            **node_categories.metadata(),
+            **columns_metadata,
+        }
+        if self.edge_id_store is not None:
+            metadata.update(self.edge_id_store.metadata())
+        with open(directory / "metadata.pkl", "wb") as f:
+            pickle.dump(metadata, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+        # Save node ID mappings and properties as LMDB
         NodeStore.build(
             directory / "node_store.lmdb",
             node_id_to_idx,
@@ -1481,9 +1626,9 @@ class CSRGraph:
             with open(directory / "edge_properties.pkl", "wb") as f:
                 pickle.dump(self.edge_properties, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-        # Save edge IDs as LMDB if present
-        if self.edge_ids is not None:
-            self._save_edge_ids_lmdb(directory / "edge_ids.lmdb", self.edge_ids)
+        # Save edge IDs as a JSON blob + offsets (see gandalf.edge_id_store)
+        if self.edge_id_store is not None:
+            self.edge_id_store.save(directory)
 
         # Save meta_kg as JSON for fast loading at query time
         if hasattr(self, "meta_kg") and self.meta_kg is not None:
@@ -1495,10 +1640,15 @@ class CSRGraph:
             with open(directory / "sri_testing_data.json", "w", encoding="utf-8") as f:
                 json.dump(self.sri_testing_data, f, separators=(",", ":"))
 
-        # Copy LMDB store if present
-        if self.lmdb_store is not None:
-            lmdb_src = self.lmdb_store._path
-            lmdb_dst = directory / "edge_properties.lmdb"
+        # Copy LMDB stores if present
+        for store, name in (
+            (self.lmdb_store, "edge_properties.lmdb"),
+            (getattr(self, "source_urls_store", None), "edge_source_urls.lmdb"),
+        ):
+            if store is None:
+                continue
+            lmdb_src = store._path
+            lmdb_dst = directory / name
             if lmdb_src.resolve() != lmdb_dst.resolve():
                 if lmdb_dst.exists():
                     shutil.rmtree(lmdb_dst)
@@ -1532,12 +1682,27 @@ class CSRGraph:
 
     @staticmethod
     def load_mmap(
-        directory: Union[str, Path], mmap_mode: Literal["r+", "r", "w+", "c"] = "r"
+        directory: Union[str, Path],
+        mmap_mode: Literal["r+", "r", "w+", "c"] = "r",
+        serve_metadata: bool = True,
     ):
         """Load graph from memory-mapped format.
 
         Supports both the new hybrid format (dedup store + LMDB) and
         the legacy format (full EdgePropertyStore with pubs/sources/quals).
+
+        Args:
+            directory: The saved graph.
+            mmap_mode: How the NumPy arrays are mapped.
+            serve_metadata: Load ``meta_kg.json`` and ``sri_testing_data.json``
+                (and build them if missing).  Only the HTTP endpoints serve
+                them; a queue worker passes False and saves their private
+                memory, which on a large graph is hundreds of megabytes.
+
+        The anonymous memory each stage of the load took is recorded on
+        ``graph.load_memory`` (a :class:`~gandalf.memory.MemoryLedger`) and
+        logged, since a mapped graph should take almost none: a stage that
+        does is a legacy file format or a metadata JSON.
         """
         directory = Path(directory)
         logger.info(
@@ -1547,8 +1712,10 @@ class CSRGraph:
             settings.load_mmaps_into_memory,
         )
         t0 = time.perf_counter()
+        ledger = MemoryLedger()
 
         graph = CSRGraph.__new__(CSRGraph)
+        graph.load_memory = ledger
 
         # Open plugin-owned traversal metadata if persisted at save time.
         # Missing namespaces (legacy graphs or newly-registered plugins)
@@ -1591,10 +1758,12 @@ class CSRGraph:
             graph.rev_to_fwd = _load_npy(rev_to_fwd_path, mmap_mode=mmap_mode)
         else:
             graph.rev_to_fwd = None  # rebuilt after full load
+        ledger.mark("csr arrays")
 
         # Load metadata
         with open(directory / "metadata.pkl", "rb") as f:
             metadata = pickle.load(f)
+        ledger.mark("metadata.pkl")
 
         graph.num_nodes = metadata["num_nodes"]
         graph.predicate_to_idx = metadata["predicate_to_idx"]
@@ -1612,12 +1781,64 @@ class CSRGraph:
             graph.node_properties = None
         else:
             # Legacy: node data was in metadata.pkl
+            logger.warning(
+                "%s has no node_store.lmdb: node ids and properties are held "
+                "as Python objects in every process (gigabytes on a large "
+                "graph). Rebuild the graph with gandalf-build.",
+                directory,
+            )
             graph.node_store = None
             graph.node_id_to_idx = metadata["node_id_to_idx"]
             graph.idx_to_node_id = {
                 idx: nid for nid, idx in graph.node_id_to_idx.items()
             }
             graph.node_properties = metadata["node_properties"]
+
+        # Per-node category index (absent from a graph saved before it existed)
+        node_sets_path = directory / NODE_SETS_FILE
+        if node_sets_path.exists() and NODE_CATEGORY_SETS_KEY in metadata:
+            graph.node_categories = NodeCategoryIndex(
+                _load_npy(node_sets_path, mmap_mode=mmap_mode),
+                metadata[NODE_CATEGORY_SETS_KEY],
+            )
+        else:
+            logger.info(
+                "  %s has no %s: a query node's categories are checked by "
+                "reading each candidate node's record. Rebuild the graph with "
+                "gandalf-build to check them from a mapped index instead.",
+                directory,
+                NODE_SETS_FILE,
+            )
+            graph.node_categories = None
+        graph.attribute_columns = AttributeColumns.load(
+            directory, metadata, lambda path: _load_npy(path, mmap_mode=mmap_mode)
+        )
+        node_ids_key = f"{NodeIdStore.metadata_prefix}_unique"
+        graph.node_id_store = (
+            NodeIdStore.load(
+                directory, metadata, in_memory=settings.load_mmaps_into_memory
+            )
+            if node_ids_key in metadata
+            and (directory / NodeIdStore.offsets_file).exists()
+            else None
+        )
+        node_names_key = f"{NodeNameStore.metadata_prefix}_unique"
+        graph.node_name_store = (
+            NodeNameStore.load(
+                directory, metadata, in_memory=settings.load_mmaps_into_memory
+            )
+            if node_names_key in metadata
+            and (directory / NodeNameStore.offsets_file).exists()
+            else None
+        )
+        if graph.attribute_columns is None:
+            logger.info(
+                "  %s has no attribute columns: attribute filters read each "
+                "candidate's record. Run python -m gandalf.attribute_columns "
+                "on it, or rebuild it with gandalf-build, to add them.",
+                directory,
+            )
+        ledger.mark("node store")
 
         # Load edge properties - detect format
         t_props_start = time.perf_counter()
@@ -1639,6 +1860,7 @@ class CSRGraph:
                 )
         else:
             raise FileNotFoundError(f"No edge property files found in {directory}")
+        ledger.mark("edge property pools")
 
         # Load LMDB store if present
         if lmdb_path.exists():
@@ -1654,49 +1876,64 @@ class CSRGraph:
         else:
             graph.lmdb_store = None
 
-        # Load edge IDs — prefer LMDB, fall back to pickle
-        edge_ids_lmdb_path = directory / "edge_ids.lmdb"
-        edge_ids_pkl_path = directory / "edge_ids.pkl"
-        if edge_ids_lmdb_path.exists():
-            import lmdb as _lmdb
+        source_urls_path = directory / "edge_source_urls.lmdb"
+        graph.source_urls_store = (
+            LMDBPropertyStore(source_urls_path, readonly=True)
+            if source_urls_path.exists()
+            else None
+        )
 
-            graph._edge_ids_env = _lmdb.open(
-                str(edge_ids_lmdb_path),
-                readonly=True,
-                max_dbs=0,
-                map_size=256 * 1024 * 1024 * 1024,
-                readahead=False,
-                lock=False,
+        # Load edge IDs (a memory-mapped JSON blob; see gandalf.edge_id_store)
+        if metadata.get("edge_ids_format") != EDGE_IDS_FORMAT:
+            raise GraphFormatError(
+                f"{directory} was built before gandalf stored edge IDs as a "
+                f"memory-mapped {EDGE_IDS_FORMAT} (it keeps them in "
+                f"edge_ids.lmdb). Rebuild the graph with gandalf-build to "
+                f"serve it."
             )
-            graph.edge_ids = None  # signal: use LMDB
-        elif edge_ids_pkl_path.exists():
-            with open(edge_ids_pkl_path, "rb") as f:
-                graph.edge_ids = pickle.load(f)
-            graph._edge_ids_env = None
+        if (directory / OFFSETS_FILE).exists():
+            graph.edge_id_store = EdgeIdStore.load(
+                directory, metadata, in_memory=settings.load_mmaps_into_memory
+            )
         else:
-            graph.edge_ids = None
-            graph._edge_ids_env = None
+            graph.edge_id_store = None
+        ledger.mark("edge ids")
 
         t_props_end = time.perf_counter()
 
         if isinstance(graph.edge_properties, EdgePropertyStore):
             stats = graph.edge_properties.dedup_stats()
-            logger.debug(
+            logger.info(
                 "  Edge property dedup: %s edges -> "
                 "%s unique source configs, "
                 "%s unique qualifier combos",
-                stats["total_edges"],
-                stats["unique_sources"],
-                stats["unique_qualifiers"],
+                f"{stats['total_edges']:,}",
+                f"{stats['unique_sources']:,}",
+                f"{stats['unique_qualifiers']:,}",
             )
+            if stats["unique_sources"] > _POOL_SIZE_WARNING:
+                logger.warning(
+                    "%s interns %s distinct source lists, held as Python "
+                    "objects in every process. A graph built before "
+                    "source_record_urls were stored off the hot path keeps "
+                    "one list per edge that has them; rebuild the graph with "
+                    "gandalf-build to shrink it.",
+                    directory,
+                    f"{stats['unique_sources']:,}",
+                )
 
         if graph.lmdb_store is not None:
             logger.debug("  LMDB detail store: %s", lmdb_path)
 
         # Rebuild rev_to_fwd if not present (legacy format)
         if graph.rev_to_fwd is None:
-            logger.debug("  Rebuilding rev_to_fwd mapping...")
+            logger.warning(
+                "%s has no rev_to_fwd.npy: rebuilding it in memory in every "
+                "process. Rebuild the graph with gandalf-build to map it.",
+                directory,
+            )
             graph._rebuild_rev_to_fwd()
+            ledger.mark("rev_to_fwd rebuild")
 
         t1 = time.perf_counter()
         logger.info(
@@ -1714,21 +1951,27 @@ class CSRGraph:
         # Load pre-computed meta_kg from disk if available (avoids
         # expensive full LMDB scan at query-time startup).
         meta_kg_path = directory / "meta_kg.json"
-        if meta_kg_path.exists():
+        if not serve_metadata:
+            graph.meta_kg = None  # not loaded: this process does not serve it
+        elif meta_kg_path.exists():
             with open(meta_kg_path, "r", encoding="utf-8") as f:
                 graph.meta_kg = json.load(f)
             logger.info("  Loaded meta_kg from %s", meta_kg_path)
         else:
             graph.meta_kg = None  # will be built by build_metadata()
+        ledger.mark("meta_kg.json")
 
         # Load pre-computed sri_testing_data from disk if available.
         sri_testing_path = directory / "sri_testing_data.json"
-        if sri_testing_path.exists():
+        if not serve_metadata:
+            graph.sri_testing_data = None
+        elif sri_testing_path.exists():
             with open(sri_testing_path, "r", encoding="utf-8") as f:
                 graph.sri_testing_data = json.load(f)
             logger.info("  Loaded sri_testing_data from %s", sri_testing_path)
         else:
             graph.sri_testing_data = None  # will be built by build_metadata()
+        ledger.mark("sri_testing_data.json")
 
         metadata_path = directory / "graph-metadata.json"
         if metadata_path.exists():
@@ -1738,12 +1981,16 @@ class CSRGraph:
         else:
             graph.graph_metadata = None
 
-        graph.build_metadata()
+        if serve_metadata:
+            graph.build_metadata()
+            ledger.mark("build_metadata (missing JSON)")
 
         # Run plugin enrichers so traversal_metadata is populated before any
         # query is executed against this graph.
         from gandalf.plugins.enrichers import run_enrichers
 
         run_enrichers(graph)
+        ledger.mark("plugin enrichers")
 
+        logger.info("  Private memory taken by the load: %s", ledger.summary())
         return graph

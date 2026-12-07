@@ -6,7 +6,7 @@ import time
 import uuid
 import weakref
 from collections import defaultdict
-from typing import Any, Optional, Union, cast
+from typing import Any, Optional, Union
 
 import numpy as np
 import orjson
@@ -32,14 +32,18 @@ from gandalf.trapi import (
     Deadline,
     InFlightEdge,
     QueryTimeout,
+    QueryTooLarge,
     finalize_response,
     prune_edge,
     timeout_response,
+    too_large_response,
+    with_source_record_urls,
 )
 from gandalf.search.edge_constraints import EdgeConstraints
 from gandalf.search.expanders import PredicateExpander, QualifierExpander
 from gandalf.search.gc_utils import GCMonitor, pause_gc, resume_gc
 from gandalf.search.node_filters import build_node_filters
+from gandalf.search.edge_matches import EdgeMatches
 from gandalf.search.query_edge import query_edge, query_subclass_edge
 from gandalf.search.reconstruct import reconstruct_paths
 
@@ -57,6 +61,9 @@ def lookup(
     deadline=None,
     attributes_as_json: bool = False,
     results_as_json: bool = False,
+    pairs: Optional[list] = None,
+    exclude_results: bool = False,
+    subclass_qnodes: Optional[list] = None,
 ):
     """Take an arbitrary Translator query graph and return all matching paths.
 
@@ -66,6 +73,8 @@ def lookup(
         bmt: Biolink Model Toolkit instance (optional, will create if not provided)
         subclass: If True, expand pinned nodes to include subclass descendants
         subclass_depth: Maximum number of subclass_of hops to traverse (default 1)
+        subclass_qnodes: With ``subclass``, the pinned qnodes to expand; the
+            others match their own ids only.  None expands every pinned qnode.
         filter_config: Optional dict of plugin-defined node filter settings
             (e.g. ``{"max_node_degree": 50, "min_information_content": 0.8}``).
             Each registered NodeFilter plugin reads its own key. Unknown keys
@@ -77,14 +86,16 @@ def lookup(
             If False, force full enrichment.  If None (default), automatically
             enable lightweight mode when path count exceeds the large result
             threshold.
-        attributes_as_json: If True, each real edge's ``attributes`` in a
-            full response is ``bytes`` -- the JSON stored in the graph, not
-            decoded -- for a caller that serializes with orjson after
-            :func:`~gandalf.trapi.to_fragments`, as the server does.
-            Decoding and re-encoding them costs more than any other step of a
-            large full response.  Read one through
-            :func:`~gandalf.trapi.edge_attributes`.  If False (default), they
-            are plain lists.
+        attributes_as_json: If True, each real edge's and each node's
+            ``attributes`` in a full response is ``bytes`` -- the JSON stored
+            in the graph, not decoded -- for a caller that serializes with
+            orjson after :func:`~gandalf.trapi.to_fragments`, as the server
+            does.  Decoding and re-encoding them costs more than any other
+            step of a large full response.  Read one through
+            :func:`~gandalf.trapi.edge_attributes` /
+            :func:`~gandalf.trapi.node_attributes`.  (A node store written
+            before node attributes were stored as JSON still gives lists.)
+            If False (default), they are plain lists.
         results_as_json: If True, results built from a single path whose
             edges all have IDs -- nearly all of them on a large query -- are
             written straight to JSON, all at once, rather than built one by
@@ -95,6 +106,18 @@ def lookup(
             Read them through :func:`~gandalf.trapi.response_results`.  The
             serialized response is byte-identical either way.  If False
             (default), every result is a dict.
+        pairs: Optional ``[subject_id, object_id]`` pairs restricting a
+            one-hop query whose ends are both pinned: an edge matches only
+            between the two ids of a listed pair, rather than between any
+            pinned subject and any pinned object.  Pinning n subjects and m
+            objects to get k specific pairs otherwise returns the edges of
+            all n * m pairs.  The pair is in query direction, so an edge
+            matched through its inverse counts for the pair it answers.
+            ``request_validation.validate_pairs`` holds the request shape it
+            needs (one edge, both ends pinned, no subclass expansion).
+        exclude_results: If True, leave ``results`` empty; the rest of the
+            message (knowledge graph, auxiliary graphs) is built as usual,
+            for a caller that only wants the edges.
         profile: If True, capture per-stage timings (BMT init, per-qedge
             query, path reconstruction, response building, LMDB enrichment,
             annotators) and append them to ``response["logs"]`` as TRAPI
@@ -176,6 +199,9 @@ def lookup(
                     deadline=deadline,
                     attributes_as_json=attributes_as_json,
                     results_as_json=results_as_json,
+                    pairs=pairs,
+                    exclude_results=exclude_results,
+                    subclass_qnodes=subclass_qnodes,
                 )
             except QueryTimeout as exc:
                 # Report the overrun as a TRAPI outcome rather than an error:
@@ -185,13 +211,21 @@ def lookup(
                 logs = log_collector.get_logs()
                 if profile:
                     logs.extend(prof.to_log_entries())
-                return timeout_response(query, deadline, logs)
+                return timeout_response(query, deadline, logs, graph=graph)
+            except QueryTooLarge as exc:
+                # Refused, not truncated: a partial result set would look
+                # complete to the client.
+                query_logger.error("%s", exc)
+                logs = log_collector.get_logs()
+                if profile:
+                    logs.extend(prof.to_log_entries())
+                return too_large_response(query, str(exc), logs, graph=graph)
 
             logs = log_collector.get_logs()
             if profile:
                 logs.extend(prof.to_log_entries())
             response["logs"] = logs
-        return finalize_response(response, query)
+        return finalize_response(response, query, graph=graph)
     finally:
         if lmdb_originals is not None:
             restore_lmdb_hook(getattr(graph, "lmdb_store", None), lmdb_originals)
@@ -215,6 +249,9 @@ def _lookup_inner(
     deadline=None,
     attributes_as_json: bool = False,
     results_as_json: bool = False,
+    pairs: Optional[list] = None,
+    exclude_results: bool = False,
+    subclass_qnodes: Optional[list] = None,
 ):
     """Inner implementation of lookup with all the core logic.
 
@@ -262,13 +299,15 @@ def _lookup_inner(
                 "Rewriting query graph for subclass expansion (depth=%s)",
                 subclass_depth,
             )
-            _rewrite_for_subclass(subqgraph, subclass_depth=subclass_depth)
+            _rewrite_for_subclass(
+                subqgraph, subclass_depth=subclass_depth, qnodes=subclass_qnodes
+            )
             # Use the rewritten graph as the query graph for the rest of the pipeline
             query_graph = copy.deepcopy(subqgraph)
 
     # Store results for each edge query
-    # edge_id -> list of (subject_idx, predicate, object_idx) tuples
-    edge_results = {}
+    # edge_id -> EdgeMatches
+    edge_results: dict[str, EdgeMatches] = {}
 
     # Store inverse predicates for each edge (needed for path reconstruction)
     # edge_id -> set of inverse predicates
@@ -288,11 +327,13 @@ def _lookup_inner(
     # would cost a node-store read per node to produce and another to turn
     # back into an index for the next edge.  A pinned qnode whose ids are
     # all unknown to the graph is bound to nothing (not left unpinned).
-    bound_idxes: dict[str, list[int]] = {
+    bound_idxes: dict[str, Union[list[int], np.ndarray]] = {
         qnode_id: _resolve_node_idxes(graph, qnode["ids"])
         for qnode_id, qnode in subqgraph["nodes"].items()
         if len(qnode.get("ids", [])) > 0
     }
+    # The pairs, as each subject's allowed objects by graph index.
+    pair_targets = _resolve_pairs(graph, pairs) if pairs is not None else None
     # Binding counts that replace a qnode's own ids for the query planner:
     # set once an edge query has discovered the qnode's nodes.
     discovered_counts: dict[str, int] = {}
@@ -398,7 +439,9 @@ def _lookup_inner(
                 node_filters=edge_node_filters,
                 start_node_constraints=start_node_constraints,
                 end_node_constraints=end_node_constraints,
+                pair_targets=pair_targets,
                 logger=logger,
+                deadline=deadline,
             )
 
         # Store results for this edge
@@ -414,28 +457,17 @@ def _lookup_inner(
             break
 
         # Bind both ends to the nodes this edge discovered, for the edges
-        # still to be queried
-        discovered_subjects = set()
-        discovered_objects = set()
-
-        for subj_idx, pred, obj_idx, via_inverse, _fwd_edge_idx in edge_matches:
-            if via_inverse:
-                # Edge was found through inverse lookup: the stored edge is
-                # subj_idx -> obj_idx, but the query direction is reversed.
-                # So subj_idx corresponds to the query's object node and
-                # obj_idx corresponds to the query's subject node.
-                discovered_subjects.add(obj_idx)
-                discovered_objects.add(subj_idx)
-            else:
-                discovered_subjects.add(subj_idx)
-                discovered_objects.add(obj_idx)
-
+        # still to be queried.  A match found through the inverse lookup is
+        # stored the other way round from the query, so each end is read in
+        # the query's direction.  The nodes are kept sorted: the next edge
+        # then reads the graph's arrays in index order, which is the order
+        # they are laid out in on disk.
         for qnode_id, discovered in (
-            (next_edge["subject"], discovered_subjects),
-            (next_edge["object"], discovered_objects),
+            (next_edge["subject"], np.unique(edge_matches.query_subj)),
+            (next_edge["object"], np.unique(edge_matches.query_obj)),
         ):
             if len(discovered) > 0:
-                bound_idxes[qnode_id] = list(discovered)
+                bound_idxes[qnode_id] = discovered
                 discovered_counts[qnode_id] = len(discovered)
 
         # Remove processed edge
@@ -462,6 +494,7 @@ def _lookup_inner(
             dehydrated=dehydrated,
             bmt=bmt,
             logger=logger,
+            attributes_as_json=attributes_as_json,
         )
 
     num_paths = len(path_data) if path_data is not None else 0
@@ -512,6 +545,11 @@ def _lookup_inner(
                 results_as_json=results_as_json,
             )
 
+    if exclude_results:
+        # The knowledge graph is filled while the results are built, so they
+        # are built all the same and only left out of the response.
+        response["message"]["results"] = []
+
     # GC summary is printed after GC is re-enabled in the caller's finally block.
     # The monitor is still accumulating events until stop() is called there.
     gc_summary = gc_monitor.summary()
@@ -534,6 +572,11 @@ def _lookup_inner(
 #: Build single-path results directly in _build_response (see there).  Only
 #: tests turn it off, to compare against the general per-group loop.
 _SINGLE_PATH_FAST = True
+
+#: With ``results_as_json``, also write results built from several paths as
+#: JSON where they need none of the per-result loop's special cases (see
+#: ``_single_path_json``).  A switch for tests and A/B runs.
+_MULTI_PATH_JSON = True
 
 #: With ``results_as_json``, the most consecutive single-path results that
 #: share one ``bytes`` entry of the results list.
@@ -624,6 +667,40 @@ def _group_layout(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]
 _JSON_CHUNK = 65_536
 
 
+def _content_key_ids(graph, fwd_eidx: np.ndarray, lightweight: bool) -> np.ndarray:
+    """Each edge's dedup content key (see ``_edge_content_key``) as a small
+    integer, equal for equal keys.
+
+    The key depends only on the edge's interned qualifier and source lists,
+    so it is worked out once per distinct pair, and remembered on the graph
+    across queries (the pools never change).  In a dehydrated response only
+    the qualifiers count, as in the general loop.
+    """
+    cache = getattr(graph, "_content_key_ids", None)
+    if cache is None:
+        # pair -> (full key id, qualifiers-only key id), and key -> id
+        cache = graph._content_key_ids = ({}, {})
+    by_pair: dict[int, tuple[int, int]] = cache[0]
+    key_ids: dict[tuple, int] = cache[1]
+    quals, sources = graph.edge_properties.pool_index_arrays(fwd_eidx)
+    pairs, first, inverse = np.unique(
+        (quals << 32) | sources, return_index=True, return_inverse=True
+    )
+    which = 1 if lightweight else 0
+    ids = np.empty(len(pairs), dtype=np.int64)
+    for i, (pair, rep) in enumerate(zip(pairs.tolist(), fwd_eidx[first].tolist())):
+        known = by_pair.get(pair)
+        if known is None:
+            key = _edge_content_key(graph, rep)
+            known = by_pair[pair] = (
+                key_ids.setdefault(key, len(key_ids)),
+                key_ids.setdefault((key[0], ()), len(key_ids)),
+            )
+        ids[i] = known[which]
+    content: np.ndarray = ids[inverse.reshape(-1)]
+    return content
+
+
 def _single_path_json(
     graph,
     layout: tuple[np.ndarray, np.ndarray, np.ndarray],
@@ -638,28 +715,36 @@ def _single_path_json(
     node_id_cache,
     node_cache,
     idx_to_predicate,
-    edge_id_map: dict,
+    query_edges: np.ndarray,
     edge_detail_map: dict,
+    edge_urls_map: dict,
     edge_templates: dict,
     minimal_edges: dict,
     lightweight: bool,
     block: int,
     deadline,
 ) -> Optional[dict]:
-    """Write every single-path result of a query as JSON, all at once.
+    """Write a query's plain results as JSON, all at once.
 
-    The array counterpart of the single-path fast path in _build_response:
-    a group of one path whose subclass matches are all identities, and whose
-    edges all have IDs, binds each node column's node and each plain edge
-    column's edge.  Its JSON is a template fixed by the query graph with those
-    IDs filled in, so the IDs are encoded once each, looked up a column at a
-    time, and whole chunks of results are joined in one call, then sliced
-    into entries of at most *block* results, cut wherever a result the loop
-    builds comes in between.
+    The array counterpart of _build_response's per-result loop for the
+    results that need none of its special cases: groups whose subclass
+    matches are all identities (child == parent), so no inferred edge, and
+    whose edges all have IDs.  Such a result binds the node of each node
+    column on its first path, and each plain qedge to the distinct edges its
+    paths go through -- one for a single-path result; for a multi-path one,
+    deduplicated as the loop does, on (stored subject, predicate, stored
+    object, qualifiers, sources), first appearance by path then kept.  Its
+    JSON is a template fixed by the query graph with those IDs filled in, so
+    the IDs are encoded once each, looked up a column at a time, and whole
+    chunks of results are joined in one call, then sliced into entries of at
+    most *block* results, cut wherever a result the loop builds comes in
+    between.
 
-    Returns None if the query's edges do not all have distinct IDs (an edge
-    would then not own its KG entry, and which edge the entry holds would
-    depend on the order results are built in), else a dict with:
+    Edge IDs come from ``graph.edge_id_store`` already encoded as JSON.
+
+    Returns None if the query's edges (*query_edges*) do not all have distinct
+    IDs (an edge would then not own its KG entry, and which edge the entry
+    holds would depend on the order results are built in), else a dict with:
 
         dict_groups: the groups left to the loop, by group index
         cuts: for each of those, how many fast results come before it
@@ -669,61 +754,137 @@ def _single_path_json(
         nodes, edges: the KG entries to file, as ``(keys, values, group,
             position)`` in first-appearance order within the fast results
     """
-    if len(set(edge_id_map.values())) != len(edge_id_map):
-        return None
+    store = graph.edge_id_store
+    if store is not None and not store.unique:
+        # The build found IDs shared between edges; see if this query has any.
+        spans = [span for span in store.get_json_batch(query_edges) if span]
+        if len(set(spans)) != len(spans):
+            return None
     rows, starts, sizes = layout
+    num_groups = len(sizes)
     first = rows[starts]
-    fast = sizes == 1
-    for subj_col, obj_col in subclass_col_ends:
-        fast &= pa_nodes[first, subj_col] == pa_nodes[first, obj_col]
-    fast_groups = np.flatnonzero(fast)
     edge_cols = [col for col, _q, _s, _o in plain_edge_cols]
     k, m = len(node_cols), len(edge_cols)
 
-    def unique_edges(fast_rows):
-        eidx = pa_fwd_eidx[np.ix_(fast_rows, edge_cols)].reshape(-1)
-        unique, first_at, inverse = np.unique(
-            eidx, return_index=True, return_inverse=True
-        )
-        return unique, first_at, inverse.reshape(-1)
+    # The groups written here: every path's subclass matches are identities,
+    # and a multi-path group only where its edges' dedup keys can be read.
+    group_of_pos = np.repeat(np.arange(num_groups), sizes)
+    row_ok = np.ones(len(rows), dtype=np.bool_)
+    for subj_col, obj_col in subclass_col_ends:
+        row_ok &= pa_nodes[rows, subj_col] == pa_nodes[rows, obj_col]
+    fast = np.ones(num_groups, dtype=np.bool_)
+    if len(rows):
+        fast = np.logical_and.reduceat(row_ok, starts)
+    if not (_MULTI_PATH_JSON and hasattr(graph.edge_properties, "pool_index_arrays")):
+        fast &= sizes == 1
 
+    # Every path of those groups, in group order then path order.
+    sel = fast[group_of_pos]
+    occ_rows = rows[sel]
+    occ_group = group_of_pos[sel]
+    if m and len(occ_rows):
+        eidx = pa_fwd_eidx[np.ix_(occ_rows, edge_cols)]
+        u_all, inv_all = np.unique(eidx.reshape(-1), return_inverse=True)
+        has_id = (
+            store.lengths(u_all) > 0
+            if store is not None
+            else np.zeros(len(u_all), dtype=np.bool_)
+        )
+        missing = ~has_id[inv_all.reshape(-1)].reshape(-1, m).all(axis=1)
+        if missing.any():
+            # An edge without an ID is left to the loop, for its stand-in id.
+            fast[np.unique(occ_group[missing])] = False
+            keep_rows = fast[occ_group]
+            occ_rows = occ_rows[keep_rows]
+            occ_group = occ_group[keep_rows]
+    fast_groups = np.flatnonzero(fast)
+    n = len(fast_groups)
     fast_rows = first[fast_groups]
-    edge_ids: list = []
-    if m:
-        u_edges, e_first, e_inv = unique_edges(fast_rows)
-        edge_ids = [edge_id_map.get(e) for e in u_edges.tolist()]
-        has_id = np.fromiter(map(bool, edge_ids), dtype=bool, count=len(edge_ids))
-        with_ids = has_id[e_inv].reshape(-1, m).all(axis=1)
-        if not with_ids.all():
-            # An edge without an ID gets a fresh one per result: the loop's.
-            fast_groups = fast_groups[with_ids]
-            fast_rows = fast_rows[with_ids]
-            u_edges, e_first, e_inv = unique_edges(fast_rows)
-            edge_ids = [edge_id_map.get(e) for e in u_edges.tolist()]
-    n = len(fast_rows)
+    num_paths = len(occ_rows)
     deadline.check("response building")
 
-    # Each edge's KG entry, built once, from its first appearance.
+    # One entry per (path, plain edge column): the edge, its result, column,
+    # path, and its ends as stored.
+    enc_edges = np.empty(0, dtype=object)
+    len_edges = np.zeros(0, dtype=np.int64)
+    edge_ids: list = []
     edge_values: list = []
-    if m:
-        at_row = fast_rows[e_first // m]
-        at_col = e_first % m
-        cols = np.asarray(edge_cols)[at_col]
-        subj_cols = np.asarray([s for _c, _q, s, _o in plain_edge_cols])[at_col]
-        obj_cols = np.asarray([o for _c, _q, _s, o in plain_edge_cols])[at_col]
-        inverse = pa_via_inv[at_row, cols].astype(bool)
-        query_subj = pa_nodes[at_row, subj_cols]
-        query_obj = pa_nodes[at_row, obj_cols]
-        stored_subj = np.where(inverse, query_obj, query_subj).tolist()
-        stored_obj = np.where(inverse, query_subj, query_obj).tolist()
-        preds = pa_preds[at_row, cols].tolist()
+    slot_bytes = np.empty((n, m), dtype=object)
+    slot_lengths = np.zeros((n, m), dtype=np.int64)
+    edge_groups = np.zeros(0, dtype=np.int64)
+    edge_positions = np.zeros(0, dtype=np.int64)
+    if m and num_paths:
+        sub = pa_fwd_eidx[np.ix_(occ_rows, edge_cols)].reshape(-1)
+        ent_group = np.repeat(occ_group, m)
+        ent_col = np.tile(np.arange(m), num_paths)
+        ent_path = np.repeat(np.arange(num_paths), m)
+        inverse = pa_via_inv[np.ix_(occ_rows, edge_cols)].astype(bool).reshape(-1)
+        subj_cols = [s for _c, _q, s, _o in plain_edge_cols]
+        obj_cols = [o for _c, _q, _s, o in plain_edge_cols]
+        query_subj = pa_nodes[np.ix_(occ_rows, subj_cols)].reshape(-1)
+        query_obj = pa_nodes[np.ix_(occ_rows, obj_cols)].reshape(-1)
+        stored_subj = np.where(inverse, query_obj, query_subj)
+        stored_obj = np.where(inverse, query_subj, query_obj)
+        preds = pa_preds[np.ix_(occ_rows, edge_cols)].reshape(-1)
+
+        # Ordered by result, then qedge, then path: each binding's edges in
+        # the order the loop meets them.  Entries come by result, path, then
+        # qedge, which is that order already when every result has one path.
+        multi = sizes[ent_group] > 1
+        if multi.any():
+            order = np.lexsort((ent_path, ent_col, ent_group))
+            multi = multi[order]
+        else:
+            order = np.arange(len(ent_group))
+        if multi.any():
+            # A multi-path result binds one edge per dedup key per qedge,
+            # the first one met.
+            cand = order[multi]
+            content = _content_key_ids(graph, sub[cand], lightweight)
+            keys = np.stack(
+                [
+                    ent_group[cand],
+                    ent_col[cand],
+                    stored_subj[cand],
+                    preds[cand],
+                    stored_obj[cand],
+                    content,
+                ],
+                axis=1,
+            )
+            _, first_at = np.unique(keys, axis=0, return_index=True)
+            dropped = np.ones(len(cand), dtype=np.bool_)
+            dropped[first_at] = False
+            keep = np.ones(len(order), dtype=np.bool_)
+            keep[np.flatnonzero(multi)[dropped]] = False
+            order = order[keep]
+        ent = order
+        ent_g = ent_group[ent]
+
+        # Each distinct edge's ID, and its KG entry built once, from its
+        # first appearance.
+        u_edges, e_first, e_inv = np.unique(
+            sub[ent], return_index=True, return_inverse=True
+        )
+        e_inv = e_inv.reshape(-1)
+        len_edges = store.lengths(u_edges) if store is not None else len_edges
+        if store is not None and len(u_edges):
+            spans = store.get_json_batch(u_edges)
+            enc_edges = np.empty(len(spans), dtype=object)
+            enc_edges[:] = spans
+            edge_ids = store.decode(spans)
+            del spans
+        at = ent[e_first]
+        first_preds = preds[at].tolist()
+        first_subj = stored_subj[at].tolist()
+        first_obj = stored_obj[at].tolist()
         cache = minimal_edges if lightweight else edge_templates
         for i, fwd_eidx in enumerate(u_edges.tolist()):
             edge = cache.get(fwd_eidx)
             if edge is None:
-                predicate = idx_to_predicate[preds[i]]
-                subj_id = node_id_cache[stored_subj[i]]
-                obj_id = node_id_cache[stored_obj[i]]
+                predicate = idx_to_predicate[first_preds[i]]
+                subj_id = node_id_cache[first_subj[i]]
+                obj_id = node_id_cache[first_obj[i]]
                 if lightweight:
                     edge = _minimal_edge(graph, fwd_eidx, predicate, subj_id, obj_id)
                 else:
@@ -734,9 +895,36 @@ def _single_path_json(
                         subj_id,
                         obj_id,
                         edge_detail_map.get(fwd_eidx, {}),
+                        edge_urls_map.get(fwd_eidx),
                     )
                 cache[fwd_eidx] = edge
             edge_values.append(edge)
+        deadline.check("response building")
+
+        # Where each edge is first filed: its result, and its place among
+        # the result's edges (qedge, then binding order, as the loop files).
+        group_start = np.searchsorted(ent_g, ent_g, side="left")
+        ent_position = np.arange(len(ent)) - group_start
+        edge_groups = ent_g[e_first]
+        edge_positions = ent_position[e_first]
+
+        # Each binding's IDs, as the JSON between its brackets.
+        slot = np.searchsorted(fast_groups, ent_g) * m + ent_col[ent]
+        run_starts = np.flatnonzero(np.r_[True, slot[1:] != slot[:-1]])
+        run_sizes = np.diff(np.r_[run_starts, len(slot)])
+        flat_bytes = slot_bytes.reshape(-1)
+        flat_lengths = slot_lengths.reshape(-1)
+        single = run_sizes == 1
+        one = run_starts[single]
+        flat_bytes[slot[one]] = enc_edges[e_inv[one]]
+        flat_lengths[slot[one]] = len_edges[e_inv[one]]
+        for start, size in zip(
+            run_starts[~single].tolist(), run_sizes[~single].tolist()
+        ):
+            ids = enc_edges[e_inv[start : start + size]].tolist()
+            joined = b",".join(ids)
+            flat_bytes[slot[start]] = joined
+            flat_lengths[slot[start]] = len(joined)
         deadline.check("response building")
 
     node_matrix = pa_nodes[np.ix_(fast_rows, [col for col, _q in node_cols])]
@@ -752,11 +940,10 @@ def _single_path_json(
         return enc, np.fromiter(map(len, enc), dtype=np.int64, count=len(enc))
 
     enc_nodes, len_nodes = encoded(node_ids)
-    enc_edges, len_edges = encoded(edge_ids)
 
-    # The template's literal pieces, around k node IDs then m edge IDs; a
-    # NUL never appears in orjson output, so it marks the gaps.  Each result
-    # ends with a comma, dropped from the last one of each entry.
+    # The template's literal pieces, around k node IDs then m edge bindings'
+    # IDs; a NUL never appears in orjson output, so it marks the gaps.  Each
+    # result ends with a comma, dropped from the last one of each entry.
     def binding(key: str) -> bytes:
         encoded: bytes = orjson.dumps(key)
         return encoded + b':{"ids":[\x00]}'
@@ -778,13 +965,13 @@ def _single_path_json(
     if k:
         lengths += len_nodes[n_inv].reshape(n, k).sum(axis=1)
     if m:
-        lengths += len_edges[e_inv].reshape(n, m).sum(axis=1)
+        lengths += slot_lengths.sum(axis=1)
     offsets = np.zeros(n + 1, dtype=np.int64)
     np.cumsum(lengths, out=offsets[1:])
 
     # Entries end at every block boundary and wherever a loop-built result
     # comes in between; chunks end on block boundaries too.
-    dict_groups = np.setdiff1d(np.arange(len(sizes)), fast_groups, assume_unique=True)
+    dict_groups = np.setdiff1d(np.arange(num_groups), fast_groups, assume_unique=True)
     cuts = np.searchsorted(fast_groups, dict_groups)
     step = max(block, 1)
     bounds = np.union1d(cuts, np.append(np.arange(0, n, step), n)).tolist()
@@ -800,7 +987,7 @@ def _single_path_json(
         for j in range(k):
             pieces[:, 2 * j + 1] = enc_nodes[n_inv[c0 * k + j : c1 * k : k]]
         for j in range(m):
-            pieces[:, 2 * (k + j) + 1] = enc_edges[e_inv[c0 * m + j : c1 * m : m]]
+            pieces[:, 2 * (k + j) + 1] = slot_bytes[c0:c1, j]
         joined = b"".join(pieces.reshape(-1).tolist())
         base = offsets[c0]
         while bi + 1 < len(bounds) and bounds[bi + 1] <= c1:
@@ -822,12 +1009,7 @@ def _single_path_json(
             fast_groups[n_first // k] if k else np.zeros(0, dtype=np.int64),
             n_first % k if k else np.zeros(0, dtype=np.int64),
         ),
-        "edges": (
-            edge_ids,
-            edge_values,
-            fast_groups[e_first // m] if m else np.zeros(0, dtype=np.int64),
-            e_first % m if m else np.zeros(0, dtype=np.int64),
-        ),
+        "edges": (edge_ids, edge_values, edge_groups, edge_positions),
     }
 
 
@@ -913,6 +1095,7 @@ def _full_edge(
     subj_id: str,
     obj_id: str,
     detail: Union[dict, bytes],
+    record_urls: Optional[bytes] = None,
 ) -> InFlightEdge:
     """A real edge's knowledge-graph Edge for a full response, pruned for 2.0.
 
@@ -922,6 +1105,8 @@ def _full_edge(
         detail: The edge's prefetched cold-path detail: ``{"attributes":
             [...]}``, its attributes' stored JSON (``attributes_as_json``),
             or ``{}`` if it has none.
+        record_urls: The edge's prefetched ``source_record_urls`` as stored
+            (JSON ``[[position, urls], ...]``), or None if it has none.
     """
     edge_props: InFlightEdge
     if type(detail) is bytes:
@@ -933,6 +1118,10 @@ def _full_edge(
         edge_props["attributes"] = detail
     else:
         edge_props = graph.get_edge_properties_by_index(fwd_eidx, lmdb_detail=detail)
+    if record_urls is not None:
+        edge_props["sources"] = with_source_record_urls(
+            edge_props["sources"], orjson.loads(record_urls)
+        )
     edge_props["predicate"] = predicate
     edge_props["subject"] = subj_id
     edge_props["object"] = obj_id
@@ -952,26 +1141,36 @@ def _minimal_edge(
 
     knowledge_level and agent_type are required on every TRAPI 2.0 Edge and
     come from the in-memory dedup store, so even a dehydrated edge carries
-    them.  A dehydrated edge otherwise carries the smallest useful shape: no
-    cold-path attributes, and no sources either, even though TRAPI 2.0
-    requires them and they are cheap to read.  Sources are the largest thing
-    left on an edge once attributes are gone (~200 bytes each), and that mode
-    exists to keep the payload minimal -- so a dehydrated response is
-    knowingly not schema-valid.  See InFlightEdge for the contract.
+    them.  So do its qualifiers, when it has any: they are part of what the
+    edge says (``affects`` the activity of, increased), they come from the
+    same store, and they tell apart parallel edges that rehydration would
+    otherwise confuse.  A dehydrated edge otherwise carries the smallest
+    useful shape: no cold-path attributes, and no sources either, even though
+    TRAPI 2.0 requires them and they are cheap to read.  Sources are the
+    largest thing left on an edge once attributes are gone (~200 bytes each),
+    and that mode exists to keep the payload minimal -- so a dehydrated
+    response is knowingly not schema-valid.  See InFlightEdge for the
+    contract.
 
-    Needs no pruning: none of its properties is one TRAPI 2.0 forbids empty.
+    Needs no pruning: none of its properties is one TRAPI 2.0 forbids empty,
+    and an edge without qualifiers has none rather than an empty list.
     """
     if fwd_eidx >= 0:
         knowledge_level, agent_type = graph.edge_properties.get_kl_at(fwd_eidx)
     else:
         knowledge_level = agent_type = NOT_PROVIDED
-    return {
+    edge: InFlightEdge = {
         "predicate": predicate,
         "subject": subj_id,
         "object": obj_id,
         "knowledge_level": knowledge_level,
         "agent_type": agent_type,
     }
+    if fwd_eidx >= 0:
+        qualifiers = graph.edge_properties.get_qualifiers(fwd_eidx)
+        if qualifiers:
+            edge["qualifiers"] = qualifiers
+    return edge
 
 
 def _edge_content_key(graph, fwd_eidx: int) -> tuple:
@@ -1169,20 +1368,33 @@ def _build_response(
     # Prefetch cold-path edge data in bulk.  The per-group loop below builds
     # edge dicts only for unique edges, but previously hit LMDB once per edge
     # (a fresh transaction + msgpack unpack each).  Collect every forward edge
-    # index up front and issue a single sorted batch read per store, then look
-    # the detail up in-memory inside the loop.  Edge attributes are only needed
-    # when not in lightweight mode; edge IDs are needed in both.
+    # index up front and issue a single sorted batch read, then look the
+    # detail up in-memory inside the loop.  Edge attributes are only needed
+    # when not in lightweight mode.  Edge IDs are read later: as JSON by
+    # _single_path_json, and as str only for the edges the loop builds with.
     edge_detail_map: dict = {}
-    edge_id_map: dict = {}
-    if pa_num_edges > 0 and pa_fwd_eidx.size:
-        unique_eidx = [int(e) for e in np.unique(pa_fwd_eidx) if e >= 0]
-        if unique_eidx:
-            if not lightweight and graph.lmdb_store is not None:
+    edge_urls_map: dict = {}
+    query_edges = np.zeros(0, dtype=np.int64)
+    # The distinct edges are a sort of every path's edges, so they are only
+    # listed where something reads them: the prefetch below (a full
+    # response), and _single_path_json's check for shared edge IDs (a graph
+    # whose build found some).  A dehydrated response over a graph with
+    # unique IDs -- every very large one -- needs neither.
+    id_store = graph.edge_id_store
+    ids_may_repeat = vector_json and id_store is not None and not id_store.unique
+    if pa_num_edges > 0 and pa_fwd_eidx.size and (not lightweight or ids_may_repeat):
+        query_edges = np.unique(pa_fwd_eidx)
+        query_edges = query_edges[query_edges >= 0]
+        if len(query_edges) and not lightweight:
+            unique_eidx = query_edges.tolist()
+            if graph.lmdb_store is not None:
                 if attributes_as_json:
                     edge_detail_map = graph.lmdb_store.get_json_batch(unique_eidx)
                 else:
                     edge_detail_map = graph.lmdb_store.get_batch(unique_eidx)
-            edge_id_map = graph.get_edge_ids_batch(unique_eidx)
+            urls_store = getattr(graph, "source_urls_store", None)
+            if urls_store is not None:
+                edge_urls_map = urls_store.get_json_batch(unique_eidx)
 
     kg_nodes = response["message"]["knowledge_graph"]["nodes"]
     kg_edges = response["message"]["knowledge_graph"]["edges"]
@@ -1218,9 +1430,19 @@ def _build_response(
     content_keys_by_pools: dict[tuple, tuple] = {}
 
     # Each real edge's Edge dict for a full response, built once.  The
-    # general loop copies it into every result that binds the edge; the
+    # general loop marks a copy of it (see edge_occurrences); the
     # single-path fast path uses it as is.
     edge_templates: dict[int, InFlightEdge] = {}
+
+    # For the general loop: what a real edge contributes to every result it
+    # appears in, per direction it was matched in (direct, inverse) -- its
+    # dedup key, as a small integer standing for the key tuple, and its
+    # marked Edge dict.  Both depend on the edge and the direction alone, so
+    # they are worked out the first time the edge is met, not once per path
+    # through it, and every result binding the edge shares the one dict
+    # (it is one knowledge-graph entry either way).
+    edge_occurrences: tuple[dict[int, tuple], dict[int, tuple]] = ({}, {})
+    edge_key_ids: dict[tuple, int] = {}
 
     # For the single-path fast path below: the non-subclass edge columns, the
     # node columns at each end of every subclass edge column, and each real
@@ -1276,8 +1498,9 @@ def _build_response(
             node_id_cache=node_id_cache,
             node_cache=node_cache,
             idx_to_predicate=idx_to_predicate,
-            edge_id_map=edge_id_map,
+            query_edges=query_edges,
             edge_detail_map=edge_detail_map,
+            edge_urls_map=edge_urls_map,
             edge_templates=edge_templates,
             minimal_edges=minimal_edges,
             lightweight=lightweight,
@@ -1300,6 +1523,13 @@ def _build_response(
             kg_nodes, kg_edges = {}, {}
             results_out = []
             marks = []
+
+    # Edge IDs of the edges the loop below builds results with; those written
+    # as JSON above took theirs from the store directly.
+    edge_id_map: dict = {}
+    if pa_num_edges > 0 and len(path_groups):
+        loop_edges = pa_fwd_eidx[np.concatenate(path_groups)]
+        edge_id_map = graph.get_edge_ids_batch(np.unique(loop_edges[loop_edges >= 0]))
 
     # GC is already disabled for the entire query (see top of lookup()).
     # Build results -- one per unique node binding combination.
@@ -1395,8 +1625,8 @@ def _build_response(
         # The edge dict itself goes into kg_edges rather than a copy: it sits
         # under one KG ID only (its edge's), the general loop only ever
         # changes copies of it, and the cache holding it is dropped when this
-        # function returns.  An edge with no ID gets a fresh uuid per result,
-        # as in the general loop, and so a copy of its own.
+        # function returns.  An edge with no ID goes under its stand-in id,
+        # as in the general loop.
         if (
             single_path_fast
             and len(rows_nodes) == 1
@@ -1436,12 +1666,10 @@ def _build_response(
                             subj_id,
                             obj_id,
                             edge_detail_map.get(fwd_eidx, {}),
+                            edge_urls_map.get(fwd_eidx),
                         )
                         edge_templates[fwd_eidx] = edge
-                edge_kg_id = edge_id_map.get(fwd_eidx)
-                if not edge_kg_id:
-                    edge_kg_id = str(uuid.uuid4())[:8]
-                    edge = edge.copy()
+                edge_kg_id = edge_id_map.get(fwd_eidx) or _stand_in_id(fwd_eidx)
                 kg_edges[edge_kg_id] = edge
                 shared = shared_bindings.get(edge_kg_id)
                 if shared is None:
@@ -1470,9 +1698,20 @@ def _build_response(
                     # Identity match: never bound, never in the KG
                     continue
 
-                predicate = idx_to_predicate[preds_row[col]]
                 is_inverse = via_inv_row[col]
                 fwd_eidx = fwd_eidx_row[col]
+
+                # A real edge met before, in this direction: only whether
+                # this result already binds an edge like it is left to check.
+                occurrence = edge_occurrences[is_inverse].get(fwd_eidx)
+                if occurrence is not None:
+                    seen_keys = edge_seen_keys[qedge_id]
+                    if occurrence[0] not in seen_keys:
+                        seen_keys.add(occurrence[0])
+                        edge_bindings_by_qedge[qedge_id].append(occurrence[1])
+                    continue
+
+                predicate = idx_to_predicate[preds_row[col]]
 
                 # Determine actual (stored) edge direction
 
@@ -1485,7 +1724,7 @@ def _build_response(
                 obj_id = node_id_cache[actual_obj_idx]
 
                 # Compute dedup key
-                if lightweight or fwd_eidx < 0:
+                if fwd_eidx < 0:
                     edge_key: tuple = (subj_id, predicate, obj_id, (), ())
                 else:
                     content_key = edge_content_keys.get(fwd_eidx)
@@ -1496,50 +1735,60 @@ def _build_response(
                             content_key = _edge_content_key(graph, fwd_eidx)
                             content_keys_by_pools[pools] = content_key
                         edge_content_keys[fwd_eidx] = content_key
+                    if lightweight:
+                        # A dehydrated edge carries its qualifiers but not its
+                        # sources, so only qualifiers tell parallel ones apart.
+                        content_key = (content_key[0], ())
                     edge_key = (subj_id, predicate, obj_id) + content_key
+                edge_key_id = edge_key_ids.setdefault(edge_key, len(edge_key_ids))
 
-                if edge_key not in edge_seen_keys[qedge_id]:
-                    edge_seen_keys[qedge_id].add(edge_key)
-                    # Build edge dict only for unique edges
-                    edge_props: InFlightEdge
-                    if not lightweight and fwd_eidx >= 0:
-                        # A real edge's full dict depends only on the edge,
-                        # so it is built once and copied per result.
-                        template = edge_templates.get(fwd_eidx)
-                        if template is None:
-                            template = _full_edge(
-                                graph,
-                                fwd_eidx,
-                                predicate,
-                                subj_id,
-                                obj_id,
-                                edge_detail_map.get(fwd_eidx, {}),
-                            )
-                            edge_templates[fwd_eidx] = template
-                        edge_props = template.copy()
-                    else:
-                        edge_props = _minimal_edge(
-                            graph, fwd_eidx, predicate, subj_id, obj_id
+                # Build the edge dict
+                edge_props: InFlightEdge
+                if not lightweight and fwd_eidx >= 0:
+                    # A real edge's full dict depends only on the edge, so
+                    # it is built once; the copy is what gets the markers.
+                    template = edge_templates.get(fwd_eidx)
+                    if template is None:
+                        template = _full_edge(
+                            graph,
+                            fwd_eidx,
+                            predicate,
+                            subj_id,
+                            obj_id,
+                            edge_detail_map.get(fwd_eidx, {}),
+                            edge_urls_map.get(fwd_eidx),
                         )
+                        edge_templates[fwd_eidx] = template
+                    edge_props = template.copy()
+                else:
+                    edge_props = _minimal_edge(
+                        graph, fwd_eidx, predicate, subj_id, obj_id
+                    )
 
-                    if fwd_eidx >= 0:
-                        orig_id = edge_id_map.get(fwd_eidx)
-                        if orig_id is not None:
-                            edge_props["_edge_id"] = orig_id
+                if fwd_eidx >= 0:
+                    orig_id = edge_id_map.get(fwd_eidx)
+                    edge_props["_edge_id"] = (
+                        orig_id if orig_id is not None else _stand_in_id(fwd_eidx)
+                    )
 
-                    # Store query-aligned subject/object for building
-                    # inferred composite edges.  edge["subject"]/["object"]
-                    # follow stored direction (swapped for inverse edges),
-                    # but superclass_node_overrides uses query direction.
-                    # Whether the edge was matched through its inverse says
-                    # which stored end each query end is; comparing IDs can't
-                    # tell for a self-loop.
-                    edge_props["_query_subject"] = node_id_cache[query_subj_idx]
-                    edge_props["_query_object"] = node_id_cache[query_obj_idx]
-                    edge_props["_matched_inverse"] = bool(is_inverse)
+                # Store query-aligned subject/object for building
+                # inferred composite edges.  edge["subject"]/["object"]
+                # follow stored direction (swapped for inverse edges),
+                # but superclass_node_overrides uses query direction.
+                # Whether the edge was matched through its inverse says
+                # which stored end each query end is; comparing IDs can't
+                # tell for a self-loop.
+                edge_props["_query_subject"] = node_id_cache[query_subj_idx]
+                edge_props["_query_object"] = node_id_cache[query_obj_idx]
+                edge_props["_matched_inverse"] = bool(is_inverse)
+                marked_edges.append(edge_props)
+                if fwd_eidx >= 0:
+                    edge_occurrences[is_inverse][fwd_eidx] = (edge_key_id, edge_props)
 
+                seen_keys = edge_seen_keys[qedge_id]
+                if edge_key_id not in seen_keys:
+                    seen_keys.add(edge_key_id)
                     edge_bindings_by_qedge[qedge_id].append(edge_props)
-                    marked_edges.append(edge_props)
 
         # This group's subclass edges, indexed by the child they derive from
         # (built on first use, per subclass qedge).
@@ -1565,7 +1814,9 @@ def _build_response(
             # rather than dropping the subclass inference when a direct edge is
             # present.
             for edge in edges:
-                edge_kg_id = edge.pop("_edge_id", None) or str(uuid.uuid4())[:8]
+                # Read, not popped: the dict is shared by every result that
+                # binds this edge.  The markers come off once all are built.
+                edge_kg_id = edge.get("_edge_id") or str(uuid.uuid4())[:8]
                 kg_edges[edge_kg_id] = edge
 
                 if attached:
@@ -1576,14 +1827,15 @@ def _build_response(
                         # The endpoint of THIS base edge that carries the subclass
                         # expansion, in query direction (never stored direction,
                         # which is swapped for inverse edges).
-                        base_child = cast(
-                            str,
-                            edge.get(
+                        # (An annotated assignment, not typing.cast: that is a
+                        # function call per edge.)
+                        base_child: str = edge[  # type: ignore[assignment]
+                            (
                                 "_query_subject"
                                 if which_end == "subject"
                                 else "_query_object"
-                            ),
-                        )
+                            )
+                        ]
 
                         by_child = subclass_edges_by_child.get(sc_edge_id)
                         if by_child is None:
@@ -1631,12 +1883,12 @@ def _build_response(
                             }
 
                         if composite_edge_id not in kg_edges:
-                            # The inferred edge restates the base edge with the
-                            # expanded child swapped for its superclass, so it
-                            # runs the way the base edge is stored.  The
-                            # overrides are keyed by query end, and an edge
-                            # matched through its inverse is stored the other
-                            # way round.
+                            # The inferred edge restates the base edge, its
+                            # qualifiers included, with the expanded child
+                            # swapped for its superclass, so it runs the way
+                            # the base edge is stored.  The overrides are keyed
+                            # by query end, and an edge matched through its
+                            # inverse is stored the other way round.
                             subject_end, object_end = "subject", "object"
                             if edge.get("_matched_inverse"):
                                 subject_end, object_end = "object", "subject"
@@ -1677,6 +1929,8 @@ def _build_response(
                                     },
                                 ],
                             }
+                            if "qualifiers" in edge:
+                                inferred_edge["qualifiers"] = edge["qualifiers"]
                             kg_edges[composite_edge_id] = inferred_edge
 
                         _append_edge_binding(binding, bound_kg_ids, composite_edge_id)
@@ -1763,13 +2017,38 @@ def _expanders_for(bmt) -> tuple[PredicateExpander, QualifierExpander]:
     return expanders
 
 
+def _stand_in_id(fwd_eidx: int) -> str:
+    """The KG id of a graph edge the build gave no ID.
+
+    One per physical edge, so the edge has one KG entry however many results
+    and derivations bind it.  A fresh id per binding filed a subclass_of edge
+    once for every edge inferred through it -- with each inferred edge and
+    support graph, keyed by it, distinct as well -- multiplying a response
+    on a pinned node with many subclass children.  Rehydration locates edges
+    by their endpoints and content, not by id.
+    """
+    return f"gandalf:edge:{fwd_eidx}"
+
+
 def _resolve_node_idxes(graph, node_ids) -> list[int]:
     """Map node IDs to graph indices, dropping IDs the graph does not contain."""
     idxes = (graph.get_node_idx(node_id) for node_id in node_ids)
     return [idx for idx in idxes if idx is not None]
 
 
-def _rewrite_for_subclass(query_graph, subclass_depth=1):
+def _resolve_pairs(graph, pairs) -> dict[int, set[int]]:
+    """Map ``[subject_id, object_id]`` pairs to each subject's allowed
+    objects by graph index, dropping pairs with an ID the graph lacks."""
+    targets: dict[int, set[int]] = defaultdict(set)
+    for subject_id, object_id in pairs:
+        subject_idx = graph.get_node_idx(subject_id)
+        object_idx = graph.get_node_idx(object_id)
+        if subject_idx is not None and object_idx is not None:
+            targets[subject_idx].add(object_idx)
+    return dict(targets)
+
+
+def _rewrite_for_subclass(query_graph, subclass_depth=1, qnodes=None):
     """Rewrite query graph to add subclass expansion for pinned nodes.
 
     For each pinned node (one with ``ids``), creates a synthetic superclass
@@ -1782,6 +2061,7 @@ def _rewrite_for_subclass(query_graph, subclass_depth=1):
     Args:
         query_graph: The query graph dict (mutated in-place).
         subclass_depth: Maximum number of ``subclass_of`` hops to traverse.
+        qnodes: The pinned qnodes to expand, or None for every one.
     """
     nodes = query_graph["nodes"]
     edges = query_graph["edges"]
@@ -1798,7 +2078,9 @@ def _rewrite_for_subclass(query_graph, subclass_depth=1):
     pinned_qnodes = [
         qnode_id
         for qnode_id, qnode in list(nodes.items())
-        if qnode.get("ids") and qnode_id not in excluded
+        if qnode.get("ids")
+        and qnode_id not in excluded
+        and (qnodes is None or qnode_id in qnodes)
     ]
 
     for qnode_id in pinned_qnodes:
