@@ -98,7 +98,14 @@ app:
 
   gandalf_worker:
     autoscaling:
+      # A KEDA ScaledObject on the job stream's lag (templates/keda.yaml).
+      # The four settings below apply only when it is enabled.
       enabled: false
+      minReplicaCount: 4
+      maxReplicaCount: 6
+      pollingInterval: 15
+      cooldownPeriod: 300
+    # The number of workers when KEDA autoscaling is off.
     replicaCount: 4
     resources:
       requests:
