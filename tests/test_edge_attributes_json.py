@@ -16,8 +16,8 @@ from gandalf.execute import orjson_default
 
 from tests.search_fixtures import bare_request, graph  # noqa: F401
 
-from gandalf.graph import CSRGraph, GraphFormatError
-from gandalf.lmdb_store import EDGE_ATTRIBUTES_FORMAT, LMDBPropertyStore
+from gandalf.graph import GRAPH_FORMAT, CSRGraph, GraphFormatError
+from gandalf.attribute_store import EdgeAttributeStore
 
 ATTRIBUTES = {
     0: [{"attribute_type_id": "biolink:publications", "value": ["PMID:1", "PMID:2"]}],
@@ -36,8 +36,10 @@ ATTRIBUTES = {
 
 @pytest.fixture
 def store(tmp_path):
-    edges = ((idx, {"attributes": attrs}) for idx, attrs in ATTRIBUTES.items())
-    return LMDBPropertyStore.build(tmp_path / "edges.lmdb", edges, num_edges=3)
+    with EdgeAttributeStore.from_attributes(
+        tmp_path, [ATTRIBUTES[idx] for idx in range(3)]
+    ) as built:
+        yield built
 
 
 def test_store_holds_each_edges_attributes_as_json(store):
@@ -58,31 +60,37 @@ def test_parsed_reads_match_the_json(store):
 
 def test_built_graph_stores_attributes_as_json(graph):  # noqa: F811
     num_edges = len(graph.fwd_targets)
-    raw = graph.lmdb_store.get_json_batch(range(num_edges))
+    raw = graph.attribute_store.get_json_batch(range(num_edges))
     assert raw, "the fixture graph should have edge attributes"
     for idx, data in raw.items():
         attributes = orjson.loads(data)
         assert isinstance(attributes, list)
-        assert graph.lmdb_store.get(idx) == {"attributes": attributes}
+        assert graph.attribute_store.get(idx) == {"attributes": attributes}
 
 
 def test_saved_graph_records_the_format_and_loads(graph, tmp_path):  # noqa: F811
     graph.save_mmap(tmp_path / "graph")
     with open(tmp_path / "graph" / "metadata.pkl", "rb") as f:
-        assert pickle.load(f)["edge_attributes_format"] == EDGE_ATTRIBUTES_FORMAT
+        assert pickle.load(f)["graph_format"] == GRAPH_FORMAT
     loaded = CSRGraph.load_mmap(tmp_path / "graph")
     num_edges = len(graph.fwd_targets)
-    assert loaded.lmdb_store.get_json_batch(
+    assert loaded.attribute_store.get_json_batch(
         range(num_edges)
-    ) == graph.lmdb_store.get_json_batch(range(num_edges))
+    ) == graph.attribute_store.get_json_batch(range(num_edges))
 
 
-def test_graph_from_before_json_attributes_is_refused(graph, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("saved_format", [None, GRAPH_FORMAT - 1, GRAPH_FORMAT + 1])
+def test_graph_in_another_format_is_refused(
+    graph, tmp_path, saved_format  # noqa: F811
+):
     graph.save_mmap(tmp_path / "graph")
     path = tmp_path / "graph" / "metadata.pkl"
     with open(path, "rb") as f:
         metadata = pickle.load(f)
-    del metadata["edge_attributes_format"]
+    if saved_format is None:
+        del metadata["graph_format"]  # as a graph from before formats were numbered
+    else:
+        metadata["graph_format"] = saved_format
     with open(path, "wb") as f:
         pickle.dump(metadata, f)
     with pytest.raises(GraphFormatError, match="Rebuild the graph"):

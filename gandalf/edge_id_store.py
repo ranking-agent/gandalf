@@ -27,10 +27,6 @@ from typing import Iterable, Optional, Sequence, TypeVar, Union
 import numpy as np
 import orjson
 
-#: Recorded as ``edge_ids_format`` in ``metadata.pkl``; ``load_mmap`` refuses
-#: a graph without it (its IDs are in ``edge_ids.lmdb``).
-EDGE_IDS_FORMAT = "json-blob"
-
 BLOB_FILE = "edge_ids.bin"
 OFFSETS_FILE = "edge_id_offsets.npy"
 
@@ -42,8 +38,8 @@ _Store = TypeVar("_Store", bound="EdgeIdStore")
 def _encode_id(edge_id) -> bytes:
     """Encode one edge ID as it is stored: a JSON string, or empty for none.
 
-    An ID that is not a string is stored as its ``str``, as the LMDB store
-    did; an empty ID counts as no ID, since a response gives such an edge a
+    An ID that is not a string is stored as its ``str``; an
+    empty ID counts as no ID, since a response gives such an edge a
     fresh one either way.
 
     >>> _encode_id("infores:x/1")
@@ -258,20 +254,102 @@ class EdgeIdStore:
 class NodeIdStore(EdgeIdStore):
     """Node IDs by node index, stored the same way as edge IDs.
 
-    The node store keeps them in LMDB too (``idx_to_id``); a response reads
-    them from here instead, with no B-tree lookup per node.  Written to
-    ``node_ids.bin`` and ``node_id_offsets.npy``.
+    Read by position when a response names its nodes, and searched by ID
+    (:meth:`index_of`) when a query names one.  Written to ``node_ids.bin``
+    and ``node_id_offsets.npy``.
 
     >>> store = NodeIdStore.from_ids(["CHEBI:1", "MONDO:2"])
     >>> store.get_batch([1, 0])
     {1: 'MONDO:2', 0: 'CHEBI:1'}
     >>> store.metadata()
-    {'node_ids_unique': True, 'node_ids_escaped': False}
+    {'node_ids_unique': True, 'node_ids_escaped': False, 'node_ids_sorted': True}
     """
 
     blob_file = "node_ids.bin"
     offsets_file = "node_id_offsets.npy"
     metadata_prefix = "node_ids"
+    #: Node indices in the order of their stored IDs, written only when the
+    #: IDs are not already in that order by index (``gandalf-build`` numbers
+    #: nodes in ID order, so its graphs have no such file).
+    order_file = "node_id_order.npy"
+
+    def __init__(
+        self,
+        blob: Blob,
+        offsets: np.ndarray,
+        unique: bool,
+        escaped: bool = True,
+        order: Optional[np.ndarray] = None,
+    ):
+        super().__init__(blob, offsets, unique, escaped)
+        #: See ``order_file``; None when index order is ID order.
+        self.order = order
+
+    @classmethod
+    def from_ids(
+        cls, ids: Sequence[Optional[str]], chunk: int = 1_000_000
+    ) -> "NodeIdStore":
+        store = super().from_ids(ids, chunk)
+        store.order = store._sort_order()
+        return store
+
+    def _sort_order(self) -> Optional[np.ndarray]:
+        """Node indices sorted by stored ID, or None if they already are."""
+        spans = self.get_json_batch(np.arange(len(self), dtype=np.int64))
+        if all(a <= b for a, b in zip(spans, spans[1:])):
+            return None
+        order = sorted(range(len(spans)), key=spans.__getitem__)
+        return np.array(order, dtype=np.uint32)
+
+    def metadata(self) -> dict:
+        return {**super().metadata(), "node_ids_sorted": self.order is None}
+
+    def save(self, directory: Path) -> None:
+        super().save(directory)
+        if self.order is not None:
+            np.save(directory / self.order_file, self.order)
+        else:
+            (directory / self.order_file).unlink(missing_ok=True)
+
+    @classmethod
+    def load(
+        cls, directory: Path, metadata: dict, in_memory: bool = False
+    ) -> "NodeIdStore":
+        store = super().load(directory, metadata, in_memory)
+        if not metadata["node_ids_sorted"]:
+            order = np.load(directory / cls.order_file, mmap_mode="r")
+            store.order = np.array(order) if in_memory else np.asarray(order)
+        return store
+
+    def index_of(self, node_id) -> Optional[int]:
+        """The index of the node whose ID is *node_id*, or None.
+
+        A binary search of the stored IDs: about twenty reads of the mapped
+        blob on a graph of a million nodes, and no table held in memory.
+
+        >>> store = NodeIdStore.from_ids(["MONDO:2", "CHEBI:1", "NCIT:3"])
+        >>> [store.index_of(i) for i in ("CHEBI:1", "MONDO:2", "NCIT:3")]
+        [1, 0, 2]
+        >>> store.index_of("NCIT"), store.index_of("ZZ:9"), store.index_of(None)
+        (None, None, None)
+        """
+        key = self._encode(node_id)
+        if not key:
+            return None
+        blob, offsets, order = self._blob, self.offsets, self.order
+        low, high = 0, len(self)
+        while low < high:
+            middle = (low + high) // 2
+            idx = middle if order is None else int(order[middle])
+            if blob[int(offsets[idx]) : int(offsets[idx + 1])] < key:
+                low = middle + 1
+            else:
+                high = middle
+        if low == len(self):
+            return None
+        idx = low if order is None else int(order[low])
+        found: bool = blob[int(offsets[idx]) : int(offsets[idx + 1])] == key
+        return idx if found else None
 
     @classmethod
     def from_id_map(cls, node_id_to_idx, num_nodes: int) -> "NodeIdStore":

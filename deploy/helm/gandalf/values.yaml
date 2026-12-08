@@ -93,10 +93,33 @@ app:
           cpu: "2"
           memory: "6Gi"
           ephemeral-storage: "6Gi"
+    # The shared volume the loader Job fills (unused with nodeLocal).  A
+    # graph built by gandalf 2.4 or later is a few GB (about 6.5 GB for the
+    # Translator graph); allow twice the graph plus its archive.
     persistentVolume:
       accessModes:
         - ReadWriteMany
       size: "40Gi"
+
+    # Keep the graph on each node's own disk instead of the shared volume:
+    # no PersistentVolumeClaim and no loader Job, but a DaemonSet that
+    # downloads loader.sources on every node (app.nodeSelector applies) and
+    # holds the files in that node's page cache.  Pods on a node share that
+    # one copy, and no query reads over a network volume.
+    nodeLocal:
+      enabled: false
+      # Directory on the node; the graph goes in <hostPath>/<release name>.
+      # Needs room for the graph plus its archive while it unpacks.  The
+      # files stay on the node after `helm uninstall`.
+      hostPath: /var/lib/gandalf
+      # For the container that holds the graph in memory.  Request a little
+      # more than the graph's size on disk, and keep the limit above it.
+      resources:
+        requests:
+          cpu: "50m"
+          memory: "7Gi"
+        limits:
+          memory: "8Gi"
 
   gandalf_worker:
     autoscaling:
@@ -109,13 +132,23 @@ app:
       cooldownPeriod: 300
     # The number of workers when KEDA autoscaling is off.
     replicaCount: 4
+    # Refuse a query once the worker's own memory passes this many MB
+    # (answered QueryTooLarge; the worker lives on) instead of letting the
+    # container be killed at its limit.  Keep it about 1Gi under
+    # resources.limits.memory, and raise both together if large queries
+    # are being refused.  0 turns the check off.
+    query_memory_limit_mb: 3072
+    # A worker runs one query at a time on one CPU.  Its memory is about
+    # 100 MB at rest plus that query's peak: the graph is memory-mapped
+    # and shared by every pod on the node, and at a few GB (graphs built
+    # by gandalf 2.4 or later) it no longer needs room in each worker.
     resources:
       requests:
         cpu: "1000m"
-        memory: "5Gi"
+        memory: "3Gi"
       limits:
         cpu: "1000m"
-        memory: "7Gi"
+        memory: "4Gi"
 
 
   openapi_config:

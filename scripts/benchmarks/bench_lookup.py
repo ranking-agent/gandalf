@@ -40,7 +40,7 @@ Measurement:
       median and min.  The profiler itself costs time, so it never runs
       during a timed run.
     * One extra run with ``profile=True`` supplies the per-stage breakdown
-      and LMDB call totals.
+      and attribute-store call totals.
     * With ``--memory``, one more run under ``tracemalloc`` records the peak
       Python + NumPy allocation during the query.  It is opt-in because
       tracing slows the run several-fold.  (Process RSS is no use here:
@@ -373,11 +373,11 @@ def bench_query(
         on_run("memory ", (time.perf_counter() - t0) * 1000.0)
     record["stages_ms"] = {label: stage_ms(tree, path) for label, path in STAGE_COLUMNS}
     record["num_paths"] = tree.get("metrics", {}).get("num_paths")
-    lmdb = tree.get("lmdb") or {}
-    record["lmdb"] = {
-        "calls": lmdb.get("calls", 0),
-        "keys": lmdb.get("total_keys", 0),
-        "ms": lmdb.get("total_ms", 0.0),
+    store = tree.get("attribute_store") or {}
+    record["attribute_store"] = {
+        "calls": store.get("calls", 0),
+        "keys": store.get("total_keys", 0),
+        "ms": store.get("total_ms", 0.0),
     }
     return record
 
@@ -543,6 +543,21 @@ def print_compare(base: dict, new: dict) -> bool:
             before, after = b["stages_ms"][label], q["stages_ms"][label]
             cells.append(f"{_fmt_ms(before)}->{_fmt_ms(after)}")
         print(f"{q['name']:<38}" + "".join(f"{c:>22}" for c in cells))
+
+    # Reports from before the record stores call this entry "lmdb".
+    print("\nAttribute reads (profiled run, before -> after):")
+    print(f"{'query':<38}{'records':>12}{'before':>10}{'after':>10}{'speedup':>9}")
+    for q in new["queries"]:
+        b = base_by_name.get(q["name"])
+        if b is None:
+            continue
+        before = (b.get("attribute_store") or b.get("lmdb") or {}).get("ms")
+        store = q.get("attribute_store") or q.get("lmdb") or {}
+        after = store.get("ms")
+        print(
+            f"{q['name']:<38}{store.get('keys', 0):>12,}"
+            f"{_fmt_ms(before):>10}{_fmt_ms(after):>10}{_ratio(before, after):>9}"
+        )
 
     if not all_same:
         print("\nWARNING: results changed for at least one query (see 'results').")

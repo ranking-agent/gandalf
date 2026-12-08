@@ -1,7 +1,7 @@
 """Per-request profiler for gandalf lookups.
 
 Captures named, nested stage timings (e.g. BMT init, per-edge query, path
-reconstruction, response building, LMDB enrichment) and emits the data as
+reconstruction, response building, attribute enrichment) and emits the data as
 TRAPI ``LogEntry`` dicts on ``message.logs`` so any TRAPI client can consume
 it without a separate UI.
 
@@ -48,7 +48,7 @@ class NullProfiler:
         return None
 
     @contextmanager
-    def lmdb_call(self, kind: str, n_keys: int) -> Iterator[None]:
+    def store_call(self, kind: str, n_keys: int) -> Iterator[None]:
         yield
 
     def to_log_entries(self) -> list[LogEntryDict]:
@@ -75,7 +75,7 @@ class Profiler:
             "children": [],
         }
         self._stack: list[dict] = [self._root]
-        self._lmdb_totals: dict[str, Any] = {
+        self._store_totals: dict[str, Any] = {
             "calls": 0,
             "total_keys": 0,
             "total_ms": 0.0,
@@ -120,13 +120,13 @@ class Profiler:
         m[key] = m.get(key, 0) + n
 
     @contextmanager
-    def lmdb_call(self, kind: str, n_keys: int) -> Iterator[None]:
+    def store_call(self, kind: str, n_keys: int) -> Iterator[None]:
         t0 = time.perf_counter()
         try:
             yield
         finally:
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            tot = self._lmdb_totals
+            tot = self._store_totals
             tot["calls"] += 1
             tot["total_keys"] += n_keys
             tot["total_ms"] += dt_ms
@@ -140,10 +140,10 @@ class Profiler:
             kind_tot["total_ms"] += dt_ms
 
     def finalize(self) -> None:
-        """Close the root node and attach LMDB totals. Safe to call twice."""
+        """Close the root node and attach attribute-store totals. Safe to call twice."""
         if self._root["duration_ms"] is None:
             self._root["duration_ms"] = (time.perf_counter() - self._t_origin) * 1000.0
-        self._root["lmdb"] = dict(self._lmdb_totals)
+        self._root["attribute_store"] = dict(self._store_totals)
 
     def to_dict(self) -> dict:
         self.finalize()
@@ -233,9 +233,9 @@ def set_profiler(
         profiler_var.reset(token)
 
 
-def install_lmdb_hook(store: Any) -> Optional[tuple]:
+def install_store_hook(store: Any) -> Optional[tuple]:
     """Wrap ``store.get``, ``store.get_batch`` and ``store.get_json_batch``
-    to record into the active profiler's ``lmdb_call``.
+    to record into the active profiler's ``store_call``.
 
     Returns ``(orig_get, orig_get_batch, orig_get_json_batch)`` so the caller
     can restore the
@@ -243,7 +243,7 @@ def install_lmdb_hook(store: Any) -> Optional[tuple]:
     could not be installed (no store, or already wrapped by another profile
     in flight).
 
-    The wrap is per-instance: it does not affect other ``LMDBPropertyStore``
+    The wrap is per-instance: it does not affect other ``EdgeAttributeStore``
     instances. The shared singleton is briefly observable to other concurrent
     requests; we guard against double-wrapping with a sentinel attribute.
     """
@@ -260,17 +260,17 @@ def install_lmdb_hook(store: Any) -> Optional[tuple]:
     prof = current_profiler()
 
     def get(edge_idx):
-        with prof.lmdb_call("get", 1):
+        with prof.store_call("get", 1):
             return orig_get(edge_idx)
 
     def get_batch(edge_indices):
         idxs = list(edge_indices)
-        with prof.lmdb_call("get_batch", len(idxs)):
+        with prof.store_call("get_batch", len(idxs)):
             return orig_get_batch(idxs)
 
     def get_json_batch(edge_indices):
         idxs = list(edge_indices)
-        with prof.lmdb_call("get_json_batch", len(idxs)):
+        with prof.store_call("get_json_batch", len(idxs)):
             return orig_get_json_batch(idxs)
 
     store.get = get
@@ -280,8 +280,8 @@ def install_lmdb_hook(store: Any) -> Optional[tuple]:
     return (orig_get, orig_get_batch, orig_get_json_batch)
 
 
-def restore_lmdb_hook(store: Any, originals: Optional[tuple]) -> None:
-    """Restore methods saved by :func:`install_lmdb_hook`."""
+def restore_store_hook(store: Any, originals: Optional[tuple]) -> None:
+    """Restore methods saved by :func:`install_store_hook`."""
     if store is None or originals is None:
         return
     orig_get, orig_get_batch, orig_get_json_batch = originals

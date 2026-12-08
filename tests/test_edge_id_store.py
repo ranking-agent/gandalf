@@ -16,12 +16,11 @@ from tests.search_fixtures import graph  # noqa: F401
 from gandalf.config import settings
 from gandalf.edge_id_store import (
     BLOB_FILE,
-    EDGE_IDS_FORMAT,
     EdgeIdStore,
     decode_id,
     ids_unique,
 )
-from gandalf.graph import CSRGraph, GraphFormatError
+from gandalf.graph import CSRGraph
 
 IDS = [
     "infores:x/1",
@@ -129,7 +128,6 @@ def test_saved_graph_keeps_its_ids(
     monkeypatch.setattr(settings, "load_mmaps_into_memory", in_memory)
     graph.save_mmap(tmp_path)
     metadata = _metadata(tmp_path)
-    assert metadata["edge_ids_format"] == EDGE_IDS_FORMAT
     assert metadata["edge_ids_unique"] is graph.edge_id_store.unique
     assert metadata["edge_ids_escaped"] is graph.edge_id_store.escaped
     loaded = CSRGraph.load_mmap(tmp_path)
@@ -148,13 +146,3 @@ def test_duplicate_ids_are_recorded(graph, tmp_path, monkeypatch):  # noqa: F811
     graph.save_mmap(tmp_path)
     assert _metadata(tmp_path)["edge_ids_unique"] is False
     assert CSRGraph.load_mmap(tmp_path).edge_id_store.unique is False
-
-
-def test_graph_with_ids_in_lmdb_is_refused(graph, tmp_path):  # noqa: F811
-    graph.save_mmap(tmp_path)
-    metadata = _metadata(tmp_path)
-    del metadata["edge_ids_format"]
-    with open(tmp_path / "metadata.pkl", "wb") as f:
-        pickle.dump(metadata, f)
-    with pytest.raises(GraphFormatError, match="Rebuild the graph"):
-        CSRGraph.load_mmap(tmp_path)

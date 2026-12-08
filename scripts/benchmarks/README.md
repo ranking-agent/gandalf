@@ -6,6 +6,7 @@
 | `fast_path_ab.py` | Whether `_build_response`'s single-path fast path leaves a response byte-identical (including key order) on a given graph and query set, how many results take it, and how much faster it builds them. |
 | `lookup_breakdown.py` | Where one lookup's time and memory go: pipeline stages, then `_build_response` statement by statement, serialization, garbage collection, and the size of each part of the response. Use this to decide what to optimize next. |
 | `edge_id_memory.py` | What holding every edge's ID costs in memory (private per worker vs shared page cache) and in batch-lookup time, for the edge-ID store against LMDB, a RAM copy, and a Python list. Reads the IDs of a built graph, or makes them up. |
+| `graph_footprint.py` | What every file of a built graph holds and what it could shrink to: each array's value range and narrowest dtype, how sparse a float column is, record lengths and repeats in the ID and name blobs, and how much each compressed record store (edge attributes, node properties) holds and saves. |
 | `generate_queries.py` | Builds a query set for any graph, spread across result-size tiers from under 100 results to over a million. |
 | `profile_query.py` | One query against a running server, end to end (includes serialization and transport). |
 | `run_benchmark.py` | The shared query set against deployed Gandalf / Retriever instances. |
@@ -34,6 +35,34 @@ python scripts/benchmarks/bench_lookup.py run \
 python scripts/benchmarks/bench_lookup.py compare \
     bench_results/baseline.json bench_results/after.json
 ```
+
+`compare` prints each query's time before and after (alone, and with
+serialization), the stage breakdown, and the time spent reading edge
+attributes from the store.
+
+### Comparing across a graph format change
+
+When the change needs a rebuilt graph, the old code cannot open the new
+graph, so run each side from its own checkout against its own graph, built
+from the same JSONL files, with the same query file:
+
+```bash
+# Before: the old commit in a second checkout, against the old graph
+git worktree add ../gandalf-before <commit before the change>
+python ../gandalf-before/scripts/benchmarks/bench_lookup.py run \
+    --graph /data/graph_old --queries queries.json \
+    --label before --out bench_results/before.json
+
+# After: this checkout, against the rebuilt graph
+python scripts/benchmarks/bench_lookup.py run \
+    --graph /data/graph_new --queries queries.json \
+    --label after --out bench_results/after.json \
+    --compare bench_results/before.json
+```
+
+Each script imports the `gandalf` beside it, so one Python environment
+serves both.  The fingerprints confirm the two graphs give the same
+answers.
 
 The query file holds either one TRAPI request body or a JSON list of them,
 the same JSON you would POST to `/query`.  Like the server, the benchmark

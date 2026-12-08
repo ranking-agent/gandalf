@@ -347,12 +347,8 @@ async def lifespan(app: FastAPI):
         await AQUEUE.client.aclose()
     if RESULTS is not None:
         await RESULTS.wait_client.aclose()
-    if (
-        GRAPH is not None
-        and hasattr(GRAPH, "lmdb_store")
-        and GRAPH.lmdb_store is not None
-    ):
-        GRAPH.lmdb_store.close()
+    if GRAPH is not None and getattr(GRAPH, "attribute_store", None) is not None:
+        GRAPH.attribute_store.close()
     logger.info("Shutdown complete.")
 
 

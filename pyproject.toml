@@ -32,6 +32,9 @@ dependencies = [
     # OpenAPI schema come from here, and its TypedDicts type gandalf's
     # internals.  Requires Python 3.10, hence the floor above.
     "translator_tom>=2.1.0",
+    # Edge attributes and node properties are stored zstd-compressed
+    # (gandalf/record_store.py); also compresses HTTP bodies and results.
+    "zstandard>=0.22.0",
 ]
 
 [project.optional-dependencies]
@@ -52,7 +55,6 @@ server = [
     # Queue mode: the job stream and result store (gandalf/jobs.py).
     "redis>=5.0.0",
     "uvicorn>=0.20.0",
-    "zstandard>=0.22.0",
 ]
 mongo = [
     "pymongo>=4.0",

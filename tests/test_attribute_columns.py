@@ -8,18 +8,15 @@ constraint and filter suites on a saved graph, where the columns are used.
 """
 
 import math
-import pickle
 import random
 
 import numpy as np
 import pytest
 
 from gandalf.attribute_columns import (
-    METADATA_KEY,
     AttributeColumns,
     NumericColumn,
     PublicationColumn,
-    add_to_graph,
     prefilter,
 )
 from gandalf.graph import CSRGraph
@@ -252,44 +249,19 @@ def test_saved_graph_has_the_columns(mapped_graph):
 
 def test_node_ids_come_from_the_mapped_store(mapped_graph):
     nodes = list(range(mapped_graph.num_nodes))
-    from_lmdb = mapped_graph.node_store.get_node_ids_batch(nodes)
-    assert mapped_graph.get_node_ids_batch(np.array(nodes[::-1])) == from_lmdb
-    assert mapped_graph.get_node_ids_batch(set(nodes)) == from_lmdb
-    assert [mapped_graph.get_node_id(n) for n in nodes] == [from_lmdb[n] for n in nodes]
+    from_store = mapped_graph.node_store.get_node_ids_batch(nodes)
+    assert mapped_graph.get_node_ids_batch(np.array(nodes[::-1])) == from_store
+    assert mapped_graph.get_node_ids_batch(set(nodes)) == from_store
+    assert [mapped_graph.get_node_id(n) for n in nodes] == [
+        from_store[n] for n in nodes
+    ]
     assert mapped_graph.get_node_id(mapped_graph.num_nodes) is None
 
 
 def _close(graph):
-    for store in (graph.node_store, graph.lmdb_store, graph.source_urls_store):
+    for store in (graph.node_store, graph.attribute_store, graph.source_urls_store):
         if store is not None:
             store.close()
-
-
-def test_columns_can_be_added_to_an_older_graph(saved_dir):
-    loaded = CSRGraph.load_mmap(saved_dir, serve_metadata=False)
-    fresh = loaded.attribute_columns
-    _close(loaded)
-    with open(saved_dir / "metadata.pkl", "rb") as f:
-        metadata = pickle.load(f)
-    del metadata[METADATA_KEY], metadata["node_ids_unique"]
-    with open(saved_dir / "metadata.pkl", "wb") as f:
-        pickle.dump(metadata, f)
-    older = CSRGraph.load_mmap(saved_dir, serve_metadata=False)
-    assert older.attribute_columns is None and older.node_id_store is None
-    _close(older)
-
-    add_to_graph(saved_dir)
-    added = CSRGraph.load_mmap(saved_dir, serve_metadata=False)
-    np.testing.assert_array_equal(
-        added.attribute_columns.node_numeric[IC].values,
-        fresh.node_numeric[IC].values,
-    )
-    for name in ("offsets", "accessions", "irregular"):
-        np.testing.assert_array_equal(
-            getattr(added.attribute_columns.edge_publications[PUBS], name),
-            getattr(fresh.edge_publications[PUBS], name),
-        )
-    assert added.node_id_store is not None
 
 
 # The lookup-level suites, rerun on a saved graph so the columns answer.

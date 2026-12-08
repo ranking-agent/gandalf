@@ -221,7 +221,7 @@ class EdgeConstraints:
 
     @property
     def needs_attributes(self) -> bool:
-        """Whether checking an edge requires the cold-path LMDB attribute read."""
+        """Whether checking an edge requires the cold-path attribute read."""
         return bool(self.attributes)
 
     def permits(self, graph, props: dict, fwd_edge_idx: int) -> bool:
@@ -259,7 +259,7 @@ class EdgeConstraints:
         if self.sources is not None and not self.sources.permits(props.get("sources")):
             return False
 
-        # Cold path last: it costs an LMDB read, so only edges that already
+        # Cold path last: it costs a record read, so only edges that already
         # passed every in-memory check pay for it.
         if self.attributes and not _edge_attributes_match(
             graph, fwd_edge_idx, self.attributes
@@ -275,7 +275,7 @@ class EdgeConstraints:
         each is tested once per distinct value among the edges rather than
         once per edge.  Attribute constraints are checked last, only on the
         edges that passed everything else: from the graph's attribute
-        columns where they can answer, else edge by edge from LMDB.
+        columns where they can answer, else edge by edge from the attribute store.
 
         Args:
             graph: The CSRGraph being traversed.
@@ -304,7 +304,7 @@ class EdgeConstraints:
             keep &= store.pool_mask("sources", fwd_edge_idx, self.sources.permits)
 
         # Attributes last.  The graph's attribute columns answer what they
-        # can; only the edges they cannot judge cost an LMDB read.
+        # can; only the edges they cannot judge cost a record read.
         if self.attributes:
             candidates = np.flatnonzero(keep)
             edges = fwd_edge_idx[candidates]
@@ -352,9 +352,9 @@ def _edges_attributes_match(
     graph, fwd_edge_idx: np.ndarray, attribute_constraints
 ) -> np.ndarray:
     """:func:`_edge_attributes_match` for many edges, read in one transaction."""
-    if graph.lmdb_store is None or len(fwd_edge_idx) == 0:
+    if graph.attribute_store is None or len(fwd_edge_idx) == 0:
         return np.zeros(len(fwd_edge_idx), dtype=np.bool_)
-    attributes = graph.lmdb_store.get_attributes_batch(fwd_edge_idx.tolist())
+    attributes = graph.attribute_store.get_attributes_batch(fwd_edge_idx.tolist())
     return np.fromiter(
         (
             bool(matches_attribute_constraints(attrs, attribute_constraints))
@@ -366,12 +366,12 @@ def _edges_attributes_match(
 
 
 def _edge_attributes_match(graph, fwd_edge_idx: int, attribute_constraints) -> bool:
-    """Check an edge's attributes, fetched from LMDB, against the constraints."""
-    if graph.lmdb_store is None:
-        # No LMDB store — no attributes to check against
+    """Check an edge's attributes, fetched from the attribute store, against the constraints."""
+    if graph.attribute_store is None:
+        # No attribute store — no attributes to check against
         return False
 
-    detail = graph.lmdb_store.get(fwd_edge_idx)
+    detail = graph.attribute_store.get(fwd_edge_idx)
     return bool(
         matches_attribute_constraints(
             detail.get("attributes", []), attribute_constraints

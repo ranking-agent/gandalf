@@ -1,0 +1,102 @@
+{{- if .Values.app.gandalf.nodeLocal.enabled }}
+# The graph on every node's own disk, in place of the shared volume and the
+# loader Job.  Each node's pod downloads app.gandalf.loader.sources into a
+# directory on that node (the same script the loader Job runs), reads the
+# files into the page cache, and then idles.  The API and worker pods on the
+# node mount that directory read-only and memory-map the files, so they
+# share the one copy in the node's memory and no query waits on a network
+# volume.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "gandalf.fullname" . }}-graph
+  labels:
+    {{- include "gandalf.labels" . | nindent 4 }}
+    service-type: graph
+spec:
+  selector:
+    matchLabels:
+      {{- include "gandalf.selectorLabels" . | nindent 6 }}
+      service-type: graph
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "100%"   # nodes download side by side
+  template:
+    metadata:
+      labels:
+        {{- include "gandalf.selectorLabels" . | nindent 8 }}
+        service-type: graph
+      annotations:
+        # Rolls the pods when the source URLs change, so every node
+        # downloads the new graph.
+        checksum/gandalf-sources: {{ include "gandalf.sourcesHash" . }}
+    spec:
+      # Root, to write to the node's disk; the API and workers read the
+      # files as a non-root user.
+      securityContext:
+        runAsUser: 0
+      terminationGracePeriodSeconds: 5
+      initContainers:
+        - name: data-loader
+          image: "{{ .Values.app.gandalf.loader.image.repository }}:{{ .Values.app.gandalf.loader.image.tag }}"
+          imagePullPolicy: {{ .Values.app.gandalf.loader.image.pullPolicy }}
+          env:
+            - name: SOURCES_HASH
+              value: {{ include "gandalf.sourcesHash" . | quote }}
+          command:
+            - sh
+            - -c
+            - |
+              {{- include "gandalf.loaderScript" . | nindent 14 }}
+          volumeMounts:
+            - name: gandalf-data
+              mountPath: {{ .Values.app.gandalf.sharedData.mountPath }}
+          {{- with .Values.app.gandalf.loader.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      containers:
+        - name: graph-cache
+          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              # Read every file once, so the whole graph is in the page
+              # cache before a query asks for any of it.
+              find "{{ include "gandalf.graphPath" . }}" -type f -exec cat {} + > /dev/null
+              touch /tmp/graph-cached
+              echo "graph cached: $(du -sh "{{ include "gandalf.graphPath" . }}" | cut -f1)"
+              trap 'exit 0' TERM
+              while true; do sleep 3600 & wait $!; done
+          volumeMounts:
+            - name: gandalf-data
+              mountPath: {{ .Values.app.gandalf.sharedData.mountPath }}
+              readOnly: true
+          # The memory request is what keeps room on the node for the
+          # graph's page cache: the scheduler leaves that much out of what
+          # it offers other pods.
+          {{- with .Values.app.gandalf.nodeLocal.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/graph-cached"]
+            periodSeconds: 10
+      volumes:
+        - name: gandalf-data
+          hostPath:
+            path: {{ include "gandalf.nodePath" . }}
+            type: DirectoryOrCreate
+      {{- with .Values.app.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.app.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

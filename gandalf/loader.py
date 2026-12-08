@@ -7,11 +7,12 @@ Pass 1: Stream edge triples to collect vocabularies (node IDs, predicates,
 Pass 2: Stream edges again, converting each to integer indices stored in
         pre-allocated numpy arrays. Simultaneously interns qualifier/source and
         knowledge_level/agent_type data into the EdgePropertyStoreBuilder and
-        writes attributes to a temporary LMDB keyed by original line index.
-Pass 3: Sort numpy arrays by (src, dst, pred) via np.lexsort. Rewrite the temp
-        LMDB in CSR-sorted order to produce the final LMDB where key == CSR
-        edge index (zero indirection at query time). Reorder the hot-path
-        dedup indices to match. Build CSR offset arrays.
+        spools attributes to a scratch file in original line order.
+Pass 3: Sort numpy arrays by (src, dst, pred) via np.lexsort. Compress the
+        spooled attributes in CSR-sorted order into the edge attribute store,
+        where a record's index is its CSR edge index (zero indirection at
+        query time). Reorder the hot-path dedup indices to match. Build CSR
+        offset arrays.
 
 The build core (``_build_graph_from_source``) is agnostic to where records come
 from: it consumes an abstract ``GraphSource`` of *already-normalized* nodes and
@@ -29,33 +30,30 @@ returns is stored on the node as a ``biothings_annotations`` TRAPI attribute.
 See ``gandalf.node_annotations``.
 """
 
-import shutil
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Optional, Union
 
 import numpy as np
 
 from gandalf.biolink import NAMED_THING
 from gandalf.graph import CSRGraph, EdgePropertyStoreBuilder
 from gandalf.edge_id_store import EdgeIdStore
-from gandalf.lmdb_store import (
-    LMDBPropertyStore,
-    _INITIAL_WRITE_MAP_SIZE,
+from gandalf.attribute_store import (
+    EdgeAttributeStore,
+    EdgeSourceUrlStore,
     encode_attributes,
-    _encode_key,
-    _put_with_resize,
 )
 from gandalf.node_annotations import (
     DEFAULT_ANNOTATION_ATTEMPTS,
     DEFAULT_ANNOTATION_BATCH_SIZE,
     annotate_node_properties,
 )
+from gandalf.record_store import RecordSpool
 from gandalf.sources import GraphSource, KGXJsonlSource
 from gandalf.trapi import prune_retrieval_sources, split_source_record_urls
 
 import logging
-import lmdb
 import orjson
 
 logger = logging.getLogger(__name__)
@@ -150,7 +148,7 @@ def _build_graph_from_source(
         logger.info("  Annotated %s nodes", f"{annotated:,}")
 
     # =================================================================
-    # Pass 2: Build arrays + dedup store + temp LMDB
+    # Pass 2: Build arrays + dedup store + spooled attributes
     # =================================================================
     logger.info(
         "Pass 2: Building arrays and property stores (%s edges)...", f"{edge_count:,}"
@@ -167,36 +165,15 @@ def _build_graph_from_source(
     # Incremental dedup builder for qualifiers + sources (hot path)
     prop_builder = EdgePropertyStoreBuilder(edge_count)
 
-    # Temp LMDB for cold-path properties (publications, attributes)
+    # Scratch files for cold-path properties (publications, attributes), in
+    # the order the edges arrive; pass 3 compresses them in CSR order.
     temp_dir = tempfile.mkdtemp(prefix="gandalf_build_")
-    temp_lmdb_path = Path(temp_dir) / "temp_props.lmdb"
-    temp_lmdb_path.mkdir(parents=True, exist_ok=True)
-
-    temp_env = lmdb.open(
-        str(temp_lmdb_path),
-        map_size=_INITIAL_WRITE_MAP_SIZE,
-        readonly=False,
-        max_dbs=0,
-        readahead=False,
-    )
+    attribute_spool = RecordSpool(Path(temp_dir) / "attributes.tmp", edge_count)
     # Per-edge source_record_urls: unique per edge, so kept out of the
     # interned source lists (see gandalf.trapi.split_source_record_urls) in
     # a sparse cold store of their own.
-    temp_urls_path = Path(temp_dir) / "temp_source_urls.lmdb"
-    temp_urls_path.mkdir(parents=True, exist_ok=True)
-    urls_env = lmdb.open(
-        str(temp_urls_path),
-        map_size=_INITIAL_WRITE_MAP_SIZE,
-        readonly=False,
-        max_dbs=0,
-        readahead=False,
-    )
-    edges_with_urls = 0
+    urls_spool = RecordSpool(Path(temp_dir) / "source_urls.tmp", edge_count)
 
-    txn = temp_env.begin(write=True)
-    urls_txn = urls_env.begin(write=True)
-    pending: List[Tuple[bytes, bytes]] = []
-    urls_pending: List[Tuple[bytes, bytes]] = []
     try:
         for i, edge in enumerate(source.iter_edges()):
             # Fill numpy arrays
@@ -221,44 +198,27 @@ def _build_graph_from_source(
                 },
             )
 
-            # Cold path: write attributes to temp LMDB, as the JSON a response
+            # Cold path: spool the attributes, as the JSON a response
             # carries (publications are included in the attributes list)
-            key = _encode_key(i)
-            val = encode_attributes(edge["attributes"])
-            txn = _put_with_resize(temp_env, txn, key, val, pending)
+            attribute_spool.add(i, encode_attributes(edge["attributes"]))
             if record_urls:
-                urls_txn = _put_with_resize(
-                    urls_env, urls_txn, key, orjson.dumps(record_urls), urls_pending
-                )
-                edges_with_urls += 1
-
-            if (i + 1) % 50_000 == 0:
-                txn.commit()
-                pending.clear()
-                txn = temp_env.begin(write=True)
-                urls_txn.commit()
-                urls_pending.clear()
-                urls_txn = urls_env.begin(write=True)
+                urls_spool.add(i, orjson.dumps(record_urls))
 
             if (i + 1) % 1_000_000 == 0:
                 logger.debug(
                     "  %s/%s edges processed...", f"{i + 1:,}", f"{edge_count:,}"
                 )
-
-        txn.commit()
-        urls_txn.commit()
+        attribute_spool.finish()
+        urls_spool.finish()
     except BaseException:
-        txn.abort()
-        urls_txn.abort()
+        attribute_spool.close()
+        urls_spool.close()
         raise
-    finally:
-        temp_env.close()
-        urls_env.close()
 
-    logger.debug("  Arrays and temp LMDB built")
+    logger.debug("  Arrays built and attributes spooled")
 
     # =================================================================
-    # Pass 3: Sort, rewrite LMDB, build CSR
+    # Pass 3: Sort, compress attributes, build CSR
     # =================================================================
     logger.info("Pass 3: Sorting and building CSR structure...")
 
@@ -290,34 +250,30 @@ def _build_graph_from_source(
         f"{stats['unique_qualifiers']:,}",
     )
 
-    # Rewrite temp LMDB in CSR-sorted order → final LMDB
-    # This is the expensive build-time step, but ensures query-time
-    # LMDB key == CSR edge index with zero indirection.
-    final_lmdb_path = Path(temp_dir) / "edge_properties.lmdb"
-    lmdb_store = LMDBPropertyStore.build_sorted(
-        db_path=final_lmdb_path,
-        temp_db_path=temp_lmdb_path,
-        sort_permutation=sort_order,
-        num_edges=edge_count,
-    )
-
-    source_urls_store = None
-    if edges_with_urls:
-        logger.info(
-            "  %s edges carry source_record_urls; storing them off the hot path",
-            f"{edges_with_urls:,}",
+    # Compress the spooled attributes in CSR-sorted order.  This is the
+    # expensive build-time step, but it makes a record's index its CSR edge
+    # index, with zero indirection at query time.
+    logger.info("  Compressing the attributes of %s edges...", f"{edge_count:,}")
+    try:
+        attribute_store = EdgeAttributeStore.build(
+            temp_dir,
+            edge_count,
+            lambda csr_pos: attribute_spool.get(int(sort_order[csr_pos])),
         )
-        source_urls_store = LMDBPropertyStore.build_sorted(
-            db_path=Path(temp_dir) / "edge_source_urls.lmdb",
-            temp_db_path=temp_urls_path,
-            sort_permutation=sort_order,
-            num_edges=edge_count,
-            sparse=True,
-        )
-
-    # Clean up temp LMDB
-    shutil.rmtree(temp_lmdb_path)
-    shutil.rmtree(temp_urls_path)
+        source_urls_store = None
+        if urls_spool.records:
+            logger.info(
+                "  %s edges carry source_record_urls; storing them off the hot path",
+                f"{urls_spool.records:,}",
+            )
+            source_urls_store = EdgeSourceUrlStore.build(
+                temp_dir,
+                edge_count,
+                lambda csr_pos: urls_spool.get(int(sort_order[csr_pos])),
+            )
+    finally:
+        attribute_spool.close()
+        urls_spool.close()
     # NOTE: sort_order is kept alive — needed for rev_to_fwd mapping below.
 
     # Build CSR offset arrays using searchsorted
@@ -387,7 +343,7 @@ def _build_graph_from_source(
     graph.edge_properties = edge_properties
     graph.edge_id_store = EdgeIdStore.from_ids(edge_ids_sorted)
     del edge_ids_sorted
-    graph.lmdb_store = lmdb_store
+    graph.attribute_store = attribute_store
     graph.source_urls_store = source_urls_store
 
     # Print statistics

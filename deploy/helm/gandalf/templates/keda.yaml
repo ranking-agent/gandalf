@@ -11,11 +11,12 @@ spec:
   # Never zero: the first query after an idle spell would otherwise wait for
   # a pod to schedule and open the graph, and Translator callers time out.
   minReplicaCount: {{ .Values.app.gandalf_worker.autoscaling.minReplicaCount }}
-  # Bounded by cluster memory: each worker needs its full limit.
+  # Bounded by the cluster's CPUs and memory: each worker needs one CPU and
+  # its full memory limit.
   maxReplicaCount: {{ .Values.app.gandalf_worker.autoscaling.maxReplicaCount }}
   pollingInterval: {{ .Values.app.gandalf_worker.autoscaling.pollingInterval }}
   # How long a worker stays after the lag drops.  A new worker is cheap
-  # (the graph is on the shared volume), so this can be short.
+  # (the graph is already downloaded), so this can be short.
   cooldownPeriod: {{ .Values.app.gandalf_worker.autoscaling.cooldownPeriod }}
   advanced:
     horizontalPodAutoscalerConfig:

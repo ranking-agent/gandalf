@@ -122,11 +122,11 @@ def report(run_idx: int, r: dict) -> None:
         print("  lookup() stage breakdown:")
         for label, dur in _stage_rows(prof):
             print(f"    {label:<32} {dur:8.1f} ms")
-        lmdb = prof.get("lmdb") or {}
-        if lmdb.get("calls"):
+        store = prof.get("attribute_store") or {}
+        if store.get("calls"):
             print(
-                f"  LMDB: {lmdb['calls']} calls, "
-                f"{lmdb['total_keys']:,} keys, {lmdb['total_ms']:.1f} ms"
+                f"  Attribute store: {store['calls']} calls, "
+                f"{store['total_keys']:,} keys, {store['total_ms']:.1f} ms"
             )
     else:
         print("  (no ProfileSummary in message.logs -- is the server built with the")

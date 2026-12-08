@@ -58,7 +58,10 @@ pytest -m integration
 gandalf/
 ├── graph.py          # CSRGraph class (core data structure)
 ├── loader.py         # JSONL to graph conversion
-├── edge_id_store.py  # Original edge IDs (memory-mapped JSON blob)
+├── edge_id_store.py  # Original edge IDs, node IDs and names (memory-mapped JSON blobs)
+├── record_store.py   # Records compressed one by one with a shared zstd dictionary (memory-mapped)
+├── attribute_store.py  # Edge attributes and source URLs, as record stores
+├── node_store.py     # Node properties (a record store) and ID lookup
 ├── node_categories.py  # Per-node category index (memory-mapped)
 ├── attribute_columns.py  # Columns of filtered attribute values (memory-mapped)
 ├── node_annotations.py  # Build-time node annotation (biothings_annotator)
@@ -134,16 +137,15 @@ Keep it that way:
   the edges (`EdgePropertyStore.pool_mask`) and indexes the verdicts back
   out.  Edge attribute constraints, whose data is unique to an edge, come
   last, on what passed everything else: from the attribute columns where
-  they can answer, else read from LMDB in one transaction per step.
+  they can answer, else read from the attribute store, once per step.
 - **A QNode's categories are checked against the category index**
   (`graph.node_categories`, `gandalf/node_categories.py`): one small integer
   per node naming which of the few hundred distinct category lists it has,
   memory-mapped like the CSR arrays (`node_category_sets.npy`, lists in
-  `metadata.pkl`).  `save_mmap` writes it, and
-  `python -m gandalf.node_categories GRAPH_DIR` adds it to a graph already
-  built.  A graph saved before it existed loads without it and falls back to reading each candidate node's record
-  from the node store (once per node per edge query, batched per step) --
-  the same answers, slower.
+  `metadata.pkl`).  `save_mmap` writes it.  A graph still held in memory
+  (built but not saved and loaded) has none and falls back to reading each
+  candidate node's record (once per node per edge query, batched per step)
+  -- the same answers, slower.
 - **Filtered attribute values are columns** (`graph.attribute_columns`,
   `gandalf/attribute_columns.py`): `biolink:information_content` as one
   float64 per node, and each edge's `biolink:publications` as integer PubMed
@@ -155,9 +157,8 @@ Keep it that way:
   `irregular`, fall back to the record (`prefilter`).  So a column can never
   change an answer -- `tests/test_attribute_columns.py` checks that on
   randomized awkward values; extend it with any new column.  `save_mmap`
-  writes them, and `python -m gandalf.attribute_columns GRAPH_DIR` adds them
-  (and `NodeIdStore` / `NodeNameStore`, the node IDs and names as
-  memory-mapped blobs for responses) to a graph already built.
+  writes them, with `NodeIdStore` / `NodeNameStore`, the node IDs and names
+  as memory-mapped blobs for responses.
 - **Dehydrated responses read no node records.**  Each node's name comes
   from `graph.node_name_store` and its most specific categories from the
   category index, resolved once per distinct category list per graph
@@ -171,9 +172,10 @@ Keep it that way:
   as those `bytes`, and `to_fragments` hands them to orjson.  Every other
   node-store reader gets lists.  Code that touches a response node's
   attributes -- annotator plugins -- goes through
-  `gandalf.trapi.node_attributes(node)`.  A record in the older msgpack form
-  still reads correctly; `tests/test_node_attributes_json.py` checks full
-  responses are byte-identical from either form.
+  `gandalf.trapi.node_attributes(node)`.  A record holding its attributes
+  as a plain msgpack array reads the same;
+  `tests/test_node_attributes_json.py` checks full responses are
+  byte-identical from either form.
 - **Node filter plugins may judge a batch**: a filter with a
   `mask(graph, node_idxes)` method is called once per step
   (`node_filter_mask`) instead of once per node.
@@ -300,7 +302,7 @@ key tuple (`edge_key_ids`), so membership tests hash an int.
 keeps one Python list per distinct `sources` value and relies on there
 being a few thousand of them.  `source_record_urls` are unique per edge,
 so the loader splits them out (`gandalf.trapi.split_source_record_urls`)
-into a sparse cold store, `edge_source_urls.lmdb` (`graph.source_urls_store`),
+into a sparse cold store, `edge_source_urls.*` (`graph.source_urls_store`),
 and `_full_edge` / `enrich_knowledge_graph` put them back
 (`with_source_record_urls`) on a *copy* of the interned list, key last, so
 output is byte-identical to a graph that kept them in the pool.  Anything
@@ -357,6 +359,18 @@ rules:
   `_single_path_json` too; `tests/test_results_as_json.py` compares the two
   byte for byte across the query shapes.
 
+**Cold records are compressed one by one** (`gandalf/record_store.py`): edge
+attributes, per-edge source URLs and node properties are each a `RecordStore`
+-- `<stem>.bin` (one zstd frame per record, in index order),
+`<stem>_offsets.npy` and `<stem>.dict` (the dictionary every frame shares,
+trained on a sample at build time; it is what makes small records compress
+well).  The blob is memory-mapped and shared like the arrays; a query
+decompresses only the records it returns, into its own memory, with a
+per-thread decompressor.  Nothing reads LMDB at query time (the plugin
+`traversal_metadata` store is the one LMDB environment left).  An ID's
+node index is a binary search of `node_ids.bin` (`NodeIdStore.index_of`),
+through `node_id_order.npy` when the IDs are not in index order.
+
 **Edge IDs are a memory-mapped blob of their JSON** (`gandalf/edge_id_store.py`):
 `edge_ids.bin` holds each edge's ID encoded as a JSON string, in forward-CSR
 order, and `edge_id_offsets.npy` (`int64`, `num_edges + 1`) where each one
@@ -367,9 +381,8 @@ keys; the per-group loop gets `str`s through `get_edge_ids_batch`, for its
 own edges only.  The build records in `metadata.pkl` whether the IDs are
 unique (`edge_ids_unique`; if so no query checks its own for duplicates) and
 whether any needed escaping (`edge_ids_escaped`; if not, an ID decodes as the
-UTF-8 between its quotes).  A graph without `edge_ids_format` keeps its IDs
-in LMDB and is refused with a rebuild message.  Memory and speed against
-LMDB: `scripts/benchmarks/edge_id_memory.py`.
+UTF-8 between its quotes).  Memory and speed against the LMDB store this
+replaced: `scripts/benchmarks/edge_id_memory.py`.
 
 Library callers get plain lists by default, and so does the server when
 `validate_responses` is on, since FastAPI's validation needs them.
@@ -447,11 +460,10 @@ Some 2.0 requirements are satisfied in the serialized graph and only change
 on a rebuild: `knowledge_level`/`agent_type` interning, `Node.name` /
 `Node.categories` normalization, `RetrievalSource.upstream_resource_ids`
 pruning (done in the loader so it covers both graph sources), the persisted
-`meta_kg.json` / `sri_testing_data.json`, the storage format of edge
-attributes (JSON arrays in `edge_properties.lmdb`, recorded as
-`edge_attributes_format` in `metadata.pkl`; `load_mmap` refuses a graph
-without it), the storage format of edge IDs (below), the node category
-index (optional: a graph without it still loads), and the order of each
+`meta_kg.json` / `sri_testing_data.json`, the files themselves (their
+layout is `GRAPH_FORMAT` in `graph.py`, recorded as `graph_format` in
+`metadata.pkl`; `load_mmap` refuses a graph saved in any other, so raise it
+whenever a file's name, encoding or meaning changes), and the order of each
 edge's qualifiers (sorted by type, so it no longer depends on the build's
 `PYTHONHASHSEED`).  Everything else is
 computed per query.  When changing a serialization rule, check which side it
@@ -517,7 +529,7 @@ through a consumer group and run them.  Rules that follow:
   running and its last words (`WorkerRegistry.record_last_words`, written
   by `main()` on an unhandled exception; none means a kill from outside).
 - **Private memory is retained heap, not the graph.**  Opening a graph
-  costs no anonymous memory (mmap + LMDB); a large response does, and glibc
+  costs no anonymous memory (everything is memory-mapped); a large response does, and glibc
   keeps the freed pages.  `gandalf.metrics.trim_heap_if_large` hands them
   back (`malloc_trim`) after each worker job and before each API query,
   above `heap_trim_threshold_mb`.  Measure with `RssAnon`, not RSS.

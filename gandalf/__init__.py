@@ -20,7 +20,7 @@ from gandalf.diagnostics import (
     diagnose_path_explosion,
 )
 from gandalf.graph import CSRGraph, EdgePropertyStore, EdgePropertyStoreBuilder
-from gandalf.lmdb_store import LMDBPropertyStore
+from gandalf.attribute_store import EdgeAttributeStore
 from gandalf.loader import build_graph_from_jsonl, build_graph_from_mongo
 from gandalf.node_annotations import (
     BIOTHINGS_ANNOTATIONS_ATTRIBUTE_TYPE_ID,
@@ -53,7 +53,7 @@ __all__ = [
     "CSRGraph",
     "EdgePropertyStore",
     "EdgePropertyStoreBuilder",
-    "LMDBPropertyStore",
+    "EdgeAttributeStore",
     # Enrichment
     "enrich_knowledge_graph",
     # Annotation

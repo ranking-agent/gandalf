@@ -59,7 +59,7 @@ def _both_ways(saved, bmt, query, **kwargs):
     fast = _message(graph, bmt, query, **kwargs)
     graph.node_name_store = None
     slow = _message(graph, bmt, query, **kwargs)
-    for store in (graph.node_store, graph.lmdb_store, graph.source_urls_store):
+    for store in (graph.node_store, graph.attribute_store, graph.source_urls_store):
         if store is not None:
             store.close()
     return fast, slow

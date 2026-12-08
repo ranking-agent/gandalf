@@ -33,5 +33,5 @@ ENV PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus
 
 # The API.  For a queue worker, run the same image with
 #   python -m gandalf.worker
-# and GANDALF_QUEUE_URL set (see deploy/k8s/).
+# and GANDALF_QUEUE_URL set (see deploy/helm/gandalf).
 CMD ["gunicorn", "gandalf.server:APP", "-c", "gunicorn.conf.py"]
