@@ -182,6 +182,26 @@ Keep it that way:
   megabytes however many nodes are pinned.
 - **No dedup set.**  A match is one edge in one direction, and each pinned
   node is traversed once (`_unique_in_order`), so nothing can be found twice.
+- **The next edge is the cheapest to read.**  `lookup` gives
+  `get_next_qedge` each bound qnode's scan cost -- the summed degree of its
+  bound nodes, from the CSR offsets -- and the planner takes the edge with
+  the cheapest bound end; its estimate (`N`, `R`) only breaks ties.  An
+  edge's ends are bound to what it found, so edges left for later only get
+  cheaper, and a hub is not read while a smaller way into the same qnode
+  remains.  An end no remaining edge touches is not bound at all.
+- **Both ends pinned: read the smaller side.**  `_query_both_pinned` finds
+  edges stored A -> B from A's outgoing edges or from B's incoming ones,
+  whichever are fewer, and puts the second kind back in the order the first
+  gives, so the matches do not depend on the side read.
+- **Membership is a table or a binary search, never `np.isin` per step.**
+  `np.isin` and `np.unique` sort (or hash) their whole input on every call:
+  against a million pinned nodes that is about a second per step, where a
+  boolean table over the graph's nodes (`_member_table`,
+  `lookup._distinct_sorted`) or a search of keys sorted once (`_in_sorted`)
+  is milliseconds.
+- **Subclass expansion walks every superclass together**, a level at a time
+  (`query_subclass_edge`), not one `edges_of` call per node.  Within a level
+  children come in the order their parents were reached.
 - **Match order is part of the output.**  Matches come pinned node by pinned
   node, a node's direct matches before its inverse ones, and results follow
   that order.  The nodes an edge discovers are bound for the next edge in

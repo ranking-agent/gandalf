@@ -66,60 +66,105 @@ def query_subclass_edge(
         self-match is included with fwd_edge_idx=-1 (no real edge).
     """
     logger = logger if logger is not None else logging.getLogger(__name__)
-    matches: list[tuple] = []
 
     if end_idxes is None:
         return EdgeMatches.empty([_SUBCLASS_OF])
 
     subclass_mask = graph.predicate_mask([_SUBCLASS_OF])
 
-    for superclass_idx in _as_index_list(end_idxes):
-        # BFS: current frontier -> next frontier, up to `depth` levels
-        # Depth 0 = identity match (the node itself)
-        frontier = {superclass_idx}
-        visited = {superclass_idx}
+    # Every superclass is walked at once, a level at a time: the frontier is
+    # (node, superclass) pairs, a superclass being its position in
+    # *end_idxes*, and a pair is one int64 key.
+    roots = np.asarray(end_idxes, dtype=np.int64).reshape(-1)
+    root_of = np.arange(len(roots), dtype=np.int64)
+    num_nodes = int(graph.num_nodes)
+    # Depth 0: each superclass matches itself (no real edge, sentinel -1)
+    children_parts = [roots]
+    root_parts = [root_of]
+    edge_parts = [np.full(len(roots), -1, dtype=np.int64)]
+    visited = root_of * num_nodes + roots  # ascending
+    frontier, frontier_root = roots, root_of
 
-        # Always include the depth-0 self-match (no real edge, sentinel -1)
-        matches.append((superclass_idx, superclass_idx, -1))
+    for _hop in range(depth):
+        if len(frontier) == 0:
+            break
+        found: list[tuple] = []
+        weights = _degrees(graph, frontier, incoming=True)
+        for start, end in _steps(weights, TRAVERSAL_CHUNK_EDGES):
+            # Walk incoming subclass_of edges: child --subclass_of--> node
+            owner, children, _pred_ids, fwd_eidxes = graph.edges_of(
+                frontier[start:end], incoming=True, predicate_mask=subclass_mask
+            )
+            found.append((children, frontier_root[start:end][owner], fwd_eidxes))
+        children, child_root, fwd_eidxes = (
+            np.concatenate(column) for column in zip(*found)
+        )
+        # A child is matched once per superclass: through the first edge
+        # that reaches it, on the first level that does.
+        keys = child_root * num_nodes + children
+        first_at = np.flatnonzero(~_in_sorted(keys, visited))
+        _, first_new = np.unique(keys[first_at], return_index=True)
+        first_at = first_at[np.sort(first_new)]
+        frontier, frontier_root = (
+            children[first_at].astype(np.int64),
+            child_root[first_at],
+        )
+        children_parts.append(frontier)
+        root_parts.append(frontier_root)
+        edge_parts.append(fwd_eidxes[first_at])
+        visited = np.sort(np.concatenate([visited, keys[first_at]]))
 
-        for _hop in range(depth):
-            next_frontier = set()
-            for node_idx in frontier:
-                # Walk incoming subclass_of edges: child --subclass_of--> node_idx
-                _owner, children, _pred_ids, fwd_eidxes = graph.edges_of(
-                    np.array([node_idx]), incoming=True, predicate_mask=subclass_mask
-                )
-                for child_idx, fwd_eidx in zip(children.tolist(), fwd_eidxes.tolist()):
-                    if child_idx in visited:
-                        continue
-                    visited.add(child_idx)
-                    next_frontier.add(child_idx)
-                    matches.append((child_idx, superclass_idx, fwd_eidx))
-            frontier = next_frontier
-            if not frontier:
-                break
+    # Superclass by superclass, each one's matches level by level.
+    root_of = np.concatenate(root_parts)
+    order = np.argsort(root_of, kind="stable")
+    num_matches = len(order)
 
     logger.debug(
-        "  Subclass traversal: found %s matches (depth=%s)", len(matches), depth
+        "  Subclass traversal: found %s matches (depth=%s)", num_matches, depth
     )
 
-    columns = np.array(matches, dtype=np.int32).reshape(-1, 3)
     return EdgeMatches(
-        subj=columns[:, 0].copy(),
-        obj=columns[:, 1].copy(),
-        pred=np.zeros(len(columns), dtype=np.int32),
-        via_inverse=np.zeros(len(columns), dtype=np.bool_),
-        fwd_edge_idx=columns[:, 2].copy(),
+        subj=np.concatenate(children_parts)[order].astype(np.int32),
+        obj=roots[root_of[order]].astype(np.int32),
+        pred=np.zeros(num_matches, dtype=np.int32),
+        via_inverse=np.zeros(num_matches, dtype=np.bool_),
+        fwd_edge_idx=np.concatenate(edge_parts)[order].astype(np.int32),
         predicates=[_SUBCLASS_OF],
     )
 
 
-def _as_index_list(node_idxes) -> list[int]:
-    """Node indices (a list or an array) as a list of Python ints."""
-    if isinstance(node_idxes, np.ndarray):
-        indices: list[int] = node_idxes.tolist()
-        return indices
-    return list(node_idxes)
+def _in_sorted(values: np.ndarray, sorted_values: np.ndarray) -> np.ndarray:
+    """Whether each of *values* is in *sorted_values* (ascending).
+
+    A binary search per value, where ``np.isin`` sorts both arrays together
+    on every call.
+
+    >>> _in_sorted(np.array([5, 1, 9, 4]), np.array([1, 4, 8])).tolist()
+    [False, True, False, True]
+    >>> _in_sorted(np.array([5, 1]), np.array([], dtype=np.int64)).tolist()
+    [False, False]
+    """
+    if len(sorted_values) == 0:
+        return np.zeros(len(values), dtype=np.bool_)
+    at = np.searchsorted(sorted_values, values)
+    at[at == len(sorted_values)] = 0
+    found: np.ndarray = sorted_values[at] == values
+    return found
+
+
+def _member_table(num_nodes: int, nodes: np.ndarray) -> np.ndarray:
+    """Boolean lookup table over node indices, True for *nodes*.
+
+    Indexing it with a step's nodes tests them all against a pinned set of
+    any size in one gather.  It costs a byte per graph node, for the length
+    of one edge query.
+
+    >>> _member_table(5, np.array([3, 1]))[np.array([0, 1, 3, 3])].tolist()
+    [False, True, True, True]
+    """
+    table = np.zeros(num_nodes, dtype=np.bool_)
+    table[nodes] = True
+    return table
 
 
 def query_edge(
@@ -421,6 +466,9 @@ def _unique_in_order(node_idxes) -> np.ndarray:
     what keeps a match from being reported more than once.
     """
     nodes = np.asarray(node_idxes, dtype=np.int64).reshape(-1)
+    # Nodes bound by an earlier edge come sorted and distinct already.
+    if bool((nodes[1:] > nodes[:-1]).all()):
+        return nodes
     _, first_at = np.unique(nodes, return_index=True)
     if len(first_at) == len(nodes):
         return nodes
@@ -647,32 +695,39 @@ def _query_both_pinned(
 ) -> tuple[list, int, list]:
     """Case 3: Both ends pinned - intersection search.
 
-    Reads each start node's outgoing edges and keeps those ending on a pinned
-    end node; then, with ``check_inverse``, each end node's outgoing edges
-    ending on a pinned start node, reported as stored and marked
-    ``via_inverse``.  An edge whose other end is not pinned is dropped before
-    anything else is looked up about it.
+    A direct match is an edge stored start -> end; with ``check_inverse``,
+    an inverse match is one stored end -> start, reported as stored and
+    marked ``via_inverse``.  Either kind can be found from either side --
+    the outgoing edges of the nodes it leaves, or the incoming edges of the
+    nodes it enters -- and each is read from whichever side has fewer edges
+    in all (:func:`_degrees`), so a hub pinned at one end costs nothing when
+    the other end is small.  An edge whose other end is not pinned is
+    dropped before anything else is looked up about it.
 
     Predicate masks are as for :func:`_query_from_pinned`.  With
-    ``pair_targets``, each start node is searched for its own allowed ends
-    only, and each end node, in the inverse pass, for the starts that list it.
+    ``pair_targets``, an edge matches only between a start node and one of
+    its own allowed ends.
 
     Returns:
         ``(parts, total_neighbors, slow_nodes)`` as :func:`_query_from_pinned`
-        does; direct matches all come before inverse ones.
+        does.  Direct matches all come before inverse ones, and each kind in
+        the order reading them from the nodes they leave gives -- node by
+        node as pinned, then as the graph stores them -- whichever side they
+        were read from.
     """
     starts = _unique_in_order(start_idxes)
     ends = _unique_in_order(end_idxes)
+    num_nodes = int(graph.num_nodes)
 
     if pair_targets is None:
-        start_has_targets = np.full(len(starts), len(ends) > 0)
-        end_has_sources = np.full(len(ends), len(starts) > 0)
+        is_start = _member_table(num_nodes, starts)
+        is_end = _member_table(num_nodes, ends)
 
         def end_allowed(pinned, other):
-            return np.isin(other, ends)
+            return is_end[other]
 
         def start_allowed(pinned, other):
-            return np.isin(other, starts)
+            return is_start[other]
 
     else:
         # The listed (start, end) pairs between pinned nodes, as int64 keys
@@ -684,27 +739,31 @@ def _query_both_pinned(
             if target in end_set
         ]
         pair_array = np.array(pairs, dtype=np.int64).reshape(-1, 2)
-        pair_keys = _pair_keys(pair_array[:, 0], pair_array[:, 1])
-        start_has_targets = np.isin(starts, pair_array[:, 0])
-        end_has_sources = np.isin(ends, pair_array[:, 1])
+        pair_keys = np.sort(_pair_keys(pair_array[:, 0], pair_array[:, 1]))
+        # Only the nodes with a partner are worth reading
+        starts = starts[np.isin(starts, pair_array[:, 0])]
+        ends = ends[np.isin(ends, pair_array[:, 1])]
 
         def end_allowed(pinned, other):
-            return np.isin(_pair_keys(pinned, other), pair_keys)
+            return _in_sorted(_pair_keys(pinned, other), pair_keys)
 
         def start_allowed(pinned, other):
-            return np.isin(_pair_keys(other, pinned), pair_keys)
+            return _in_sorted(_pair_keys(other, pinned), pair_keys)
 
     parts: list[tuple] = []
     total_neighbors = 0
     slow_nodes: list[tuple] = []
+    if len(starts) == 0 or len(ends) == 0:
+        return parts, total_neighbors, slow_nodes
 
-    def search(nodes, has_partner, nodes_ok, other_ok, other_allowed, mask, inverse):
-        """Edges out of *nodes* that end on an allowed pinned node."""
+    def search(nodes, nodes_ok, other_ok, other_allowed, mask, incoming, inverse):
+        """Edges out of (or into) *nodes* whose other end is an allowed
+        pinned node, as parts."""
         nonlocal total_neighbors
-        nodes = nodes[has_partner]
+        found: list[tuple] = []
         if nodes_ok:
             nodes = nodes[nodes_ok.mask(nodes)]
-        weights = _degrees(graph, nodes, incoming=False)
+        weights = _degrees(graph, nodes, incoming=incoming)
         for start, end in _steps(weights, TRAVERSAL_CHUNK_EDGES):
             if deadline:
                 deadline.check("edge query")
@@ -712,30 +771,94 @@ def _query_both_pinned(
             scanned, (_owner, pinned, other, pred_ids, fwd_edge_idx) = _read_edges(
                 graph,
                 nodes[start:end],
-                False,
+                incoming,
                 mask,
                 other_ok,
                 edge_constraints,
                 other_allowed=other_allowed,
             )
-            parts.append(_stored(pinned, other, pred_ids, fwd_edge_idx, False, inverse))
-            # For diagnostics: every neighbour of a start node, but only the
-            # pinned ones of an end node.
+            found.append(
+                _stored(pinned, other, pred_ids, fwd_edge_idx, incoming, inverse)
+            )
+            # For diagnostics: every edge read for the direct matches, but
+            # only those between pinned nodes for the inverse ones.
             neighbors = scanned if inverse else int(weights[start:end].sum())
             total_neighbors += neighbors
             seconds = time.perf_counter() - t_step
             if seconds > _SLOW_STEP_SECONDS:
                 heaviest = start + int(np.argmax(weights[start:end]))
                 slow_nodes.append((int(nodes[heaviest]), neighbors, seconds))
+        return found
 
-    search(
-        starts, start_has_targets, start_ok, end_ok, end_allowed, forward_mask, False
+    def edges_between(
+        sources,
+        targets,
+        sources_ok,
+        targets_ok,
+        source_allowed,
+        target_allowed,
+        mask,
+        inverse,
+    ):
+        """Edges stored *sources* -> *targets*, in order of source, then as
+        stored: read from the sources, or from the targets if those have
+        fewer edges to read."""
+        out_edges = int(_degrees(graph, sources, incoming=False).sum())
+        in_edges = int(_degrees(graph, targets, incoming=True).sum())
+        if out_edges <= in_edges:
+            return search(
+                sources, sources_ok, targets_ok, target_allowed, mask, False, inverse
+            )
+        found = search(
+            targets, targets_ok, sources_ok, source_allowed, mask, True, inverse
+        )
+        merged = EdgeMatches.concatenate(found, ())
+        # A source's edges are consecutive in the forward CSR, in the order
+        # reading them from the source gives.
+        if bool((sources[1:] > sources[:-1]).all()):
+            order = np.argsort(merged.fwd_edge_idx, kind="stable")
+        else:
+            by_source = np.argsort(sources, kind="stable")
+            source_rank = by_source[
+                np.searchsorted(sources, merged.subj, sorter=by_source)
+            ]
+            order = np.lexsort((merged.fwd_edge_idx, source_rank))
+        return [
+            (
+                merged.subj[order],
+                merged.obj[order],
+                merged.pred[order],
+                inverse,
+                merged.fwd_edge_idx[order],
+            )
+        ]
+
+    parts.extend(
+        edges_between(
+            starts,
+            ends,
+            start_ok,
+            end_ok,
+            start_allowed,
+            end_allowed,
+            forward_mask,
+            False,
+        )
     )
     # Also check reverse direction for symmetric/inverse predicates:
     # edges end_node --inverse(P)--> start_node
     if check_inverse:
-        search(
-            ends, end_has_sources, end_ok, start_ok, start_allowed, inverse_mask, True
+        parts.extend(
+            edges_between(
+                ends,
+                starts,
+                end_ok,
+                start_ok,
+                end_allowed,
+                start_allowed,
+                inverse_mask,
+                True,
+            )
         )
 
     return parts, total_neighbors, slow_nodes
