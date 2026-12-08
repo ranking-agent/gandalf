@@ -335,20 +335,26 @@ Two rules follow:
   modes serialize to the same bytes.
 
 **Plain results are written straight to JSON.**  The server also calls
-`lookup(..., results_as_json=True)`.  Nearly every result on a large query
-needs no inferred edge: its subclass matches are identities.
-`_single_path_json` writes all of those at once rather than building them
-one by one -- single-path results (the fast path above) and, with
-`_MULTI_PATH_JSON`, multi-path ones too: it picks them out with NumPy masks,
-works out each multi-path result's edge bindings with the loop's dedup rule
-(stored subject, predicate, stored object, and `_edge_content_key`, as
-integers via `_content_key_ids`, cached per graph), builds each unique
-edge's KG entry once, and fills a JSON template fixed by the query graph
-with each result's IDs, encoded once each.  Runs of consecutive results
-become single `bytes` entries of `message["results"]`, among the results the
-per-group loop still builds as dicts (inferred edges, edges without IDs,
-ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.  The
-rules:
+`lookup(..., results_as_json=True)`.  `_single_path_json` writes results all
+at once rather than building them one by one -- single-path results (the
+fast path above), with `_MULTI_PATH_JSON` multi-path ones too, and with
+`_INFERRED_JSON` those that bind inferred edges: it picks them out with
+NumPy masks, works out each multi-path result's edge bindings with the
+loop's dedup rule (stored subject, predicate, stored object, and
+`_edge_content_key`, as integers via `_content_key_ids`, cached per graph),
+builds each unique edge's KG entry once, and fills a JSON template fixed by
+the query graph with each result's IDs, encoded once each.  An inferred
+edge is built once per distinct (base edge, subclass edges) combination --
+its composite id, auxiliary graph and KG edge (`_inferred_edge`, shared
+with the loop) -- and the base edge, subclass edges and child nodes are
+filed in the KG where the loop would file them.  Runs of consecutive
+results become single `bytes` entries of `message["results"]`, among the
+results the per-group loop still builds as dicts (edges without IDs,
+ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.
+The writer hands inferred results back to the loop, whole query at a time,
+when a subclass match is deeper than one hop (its stored edge does not end
+at the superclass) or two different combinations would share a composite
+edge id.  The rules:
 - **Read or change results through `gandalf.trapi.response_results(response)`**
   (response annotator plugins included), which decodes them in place.
 - **Output stays byte-identical to the dict path**, results and

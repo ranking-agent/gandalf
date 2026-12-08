@@ -96,9 +96,9 @@ def lookup(
             :func:`~gandalf.trapi.node_attributes`.  (A node store written
             before node attributes were stored as JSON still gives lists.)
             If False (default), they are plain lists.
-        results_as_json: If True, results built from a single path whose
-            edges all have IDs -- nearly all of them on a large query -- are
-            written straight to JSON, all at once, rather than built one by
+        results_as_json: If True, results whose edges all have IDs --
+            nearly all of them on a large query, inferred (subclass) edges
+            included -- are written straight to JSON, all at once, rather than built one by
             one as dicts: ``message["results"]`` then holds ``bytes``
             entries, each a run of consecutive results, among the results
             still built as dicts, for a caller that serializes with orjson
@@ -591,6 +591,11 @@ _SINGLE_PATH_FAST = True
 #: ``_single_path_json``).  A switch for tests and A/B runs.
 _MULTI_PATH_JSON = True
 
+#: With ``results_as_json``, also write results that bind an inferred edge
+#: -- a subclass match that is not an identity -- as JSON (see
+#: ``_single_path_json``).  A switch for tests and A/B runs.
+_INFERRED_JSON = True
+
 #: With ``results_as_json``, the most consecutive single-path results that
 #: share one ``bytes`` entry of the results list.
 _RESULTS_BLOCK = 4096
@@ -722,9 +727,10 @@ def _single_path_json(
     pa_preds: np.ndarray,
     pa_via_inv: np.ndarray,
     pa_fwd_eidx: np.ndarray,
-    node_cols: list[tuple[int, str]],
+    node_cols: list[tuple[int, str, int]],
     plain_edge_cols: list,
     subclass_col_ends: list,
+    attached_cols: Optional[list],
     node_id_cache,
     node_cache,
     idx_to_predicate,
@@ -737,23 +743,41 @@ def _single_path_json(
     block: int,
     deadline,
 ) -> Optional[dict]:
-    """Write a query's plain results as JSON, all at once.
+    """Write a query's results as JSON, all at once.
 
-    The array counterpart of _build_response's per-result loop for the
-    results that need none of its special cases: groups whose subclass
-    matches are all identities (child == parent), so no inferred edge, and
-    whose edges all have IDs.  Such a result binds the node of each node
-    column on its first path, and each plain qedge to the distinct edges its
-    paths go through -- one for a single-path result; for a multi-path one,
+    The array counterpart of _build_response's per-result loop, for the
+    results whose edges all have IDs.  Such a result binds each qnode to its
+    node on the result's first path -- a subclass-expanded qnode to its
+    superclass -- and each plain qedge to the distinct edges its paths go
+    through: one for a single-path result; for a multi-path one,
     deduplicated as the loop does, on (stored subject, predicate, stored
-    object, qualifiers, sources), first appearance by path then kept.  Its
-    JSON is a template fixed by the query graph with those IDs filled in, so
-    the IDs are encoded once each, looked up a column at a time, and whole
-    chunks of results are joined in one call, then sliced into entries of at
-    most *block* results, cut wherever a result the loop builds comes in
-    between.
+    object, qualifiers, sources), first appearance by path then kept.
+
+    Where an end of such an edge is a subclass of the node the query pinned
+    (*attached_cols*; the subclass match on its path is not an identity),
+    the result binds an inferred edge instead, exactly as the loop builds
+    it: the edge restated between the superclasses, with a support graph of
+    the edge and the ``subclass_of`` edges it was inferred through.  The
+    inferred edge, its support graph and the ``subclass_of`` edges are
+    built once per distinct combination, whatever number of results bind it.
+
+    A result's JSON is a template fixed by the query graph with those IDs
+    filled in, so the IDs are encoded once each, looked up a column at a
+    time, and whole chunks of results are joined in one call, then sliced
+    into entries of at most *block* results, cut wherever a result the loop
+    builds comes in between.
 
     Edge IDs come from ``graph.edge_id_store`` already encoded as JSON.
+
+    Args:
+        node_cols: ``(column, qnode, bound column)`` per bound qnode: its
+            own node column, and the column of the node it is bound to (its
+            superclass's, or its own).
+        attached_cols: Per plain edge column, its subject end then its
+            object end: ``(subclass edge column, superclass node column)``
+            where that qnode was subclass-expanded, else None.  None for
+            the whole argument leaves results with an inferred edge to the
+            loop.
 
     Returns None if the query's edges (*query_edges*) do not all have distinct
     IDs (an edge would then not own its KG entry, and which edge the entry
@@ -764,8 +788,9 @@ def _single_path_json(
         entries: ``(end, bytes)`` per results-list entry, ``end`` being the
             fast-result index it runs to
         num_fast: how many results were written
-        nodes, edges: the KG entries to file, as ``(keys, values, group,
-            position)`` in first-appearance order within the fast results
+        nodes, edges, aux: the KG nodes, KG edges and auxiliary graphs to
+            file, each as ``(keys, values, group, position)``, one per key,
+            at its first appearance within the fast results
     """
     store = graph.edge_id_store
     if store is not None and not store.unique:
@@ -778,32 +803,71 @@ def _single_path_json(
     first = rows[starts]
     edge_cols = [col for col, _q, _s, _o in plain_edge_cols]
     k, m = len(node_cols), len(edge_cols)
+    inferred_json = _INFERRED_JSON and attached_cols is not None
 
-    # The groups written here: every path's subclass matches are identities,
-    # and a multi-path group only where its edges' dedup keys can be read.
+    def without_inferred() -> Optional[dict]:
+        """Write the plain results only: the loop builds the inferred ones."""
+        return _single_path_json(
+            graph,
+            layout,
+            pa_nodes=pa_nodes,
+            pa_preds=pa_preds,
+            pa_via_inv=pa_via_inv,
+            pa_fwd_eidx=pa_fwd_eidx,
+            node_cols=node_cols,
+            plain_edge_cols=plain_edge_cols,
+            subclass_col_ends=subclass_col_ends,
+            attached_cols=None,
+            node_id_cache=node_id_cache,
+            node_cache=node_cache,
+            idx_to_predicate=idx_to_predicate,
+            query_edges=query_edges,
+            edge_detail_map=edge_detail_map,
+            edge_urls_map=edge_urls_map,
+            edge_templates=edge_templates,
+            minimal_edges=minimal_edges,
+            lightweight=lightweight,
+            block=block,
+            deadline=deadline,
+        )
+
+    # The groups written here.  Without inferred edges, only those whose
+    # every path's subclass matches are identities; and a multi-path group
+    # only where its edges' dedup keys can be read.
     group_of_pos = np.repeat(np.arange(num_groups), sizes)
-    row_ok = np.ones(len(rows), dtype=np.bool_)
-    for subj_col, obj_col in subclass_col_ends:
-        row_ok &= pa_nodes[rows, subj_col] == pa_nodes[rows, obj_col]
     fast = np.ones(num_groups, dtype=np.bool_)
-    if len(rows):
+    if not inferred_json and len(rows):
+        row_ok = np.ones(len(rows), dtype=np.bool_)
+        for subj_col, obj_col in subclass_col_ends:
+            row_ok &= pa_nodes[rows, subj_col] == pa_nodes[rows, obj_col]
         fast = np.logical_and.reduceat(row_ok, starts)
     if not (_MULTI_PATH_JSON and hasattr(graph.edge_properties, "pool_index_arrays")):
         fast &= sizes == 1
+
+    # The subclass edge columns an inferred edge reads.  A subclass match
+    # is a real edge, wanting an ID, unless it is an identity (-1).
+    attached_edge_cols: list = []
+    if inferred_json:
+        attached_edge_cols = sorted(
+            {end[0] for ends in attached_cols or [] for end in ends if end}
+        )
 
     # Every path of those groups, in group order then path order.
     sel = fast[group_of_pos]
     occ_rows = rows[sel]
     occ_group = group_of_pos[sel]
-    if m and len(occ_rows):
-        eidx = pa_fwd_eidx[np.ix_(occ_rows, edge_cols)]
+    id_cols = edge_cols + attached_edge_cols
+    if id_cols and len(occ_rows):
+        eidx = pa_fwd_eidx[np.ix_(occ_rows, id_cols)]
         u_all, inv_all = np.unique(eidx.reshape(-1), return_inverse=True)
-        has_id = (
-            store.lengths(u_all) > 0
-            if store is not None
-            else np.zeros(len(u_all), dtype=np.bool_)
-        )
-        missing = ~has_id[inv_all.reshape(-1)].reshape(-1, m).all(axis=1)
+        has_id = np.zeros(len(u_all), dtype=np.bool_)
+        real = u_all >= 0
+        if store is not None:
+            has_id[real] = store.lengths(u_all[real]) > 0
+        found = has_id[inv_all.reshape(-1)].reshape(-1, len(id_cols))
+        # An identity match stands for no edge at all.
+        found[:, m:] |= eidx[:, m:] < 0
+        missing = ~found.all(axis=1)
         if missing.any():
             # An edge without an ID is left to the loop, for its stand-in id.
             fast[np.unique(occ_group[missing])] = False
@@ -822,10 +886,17 @@ def _single_path_json(
     len_edges = np.zeros(0, dtype=np.int64)
     edge_ids: list = []
     edge_values: list = []
+    aux_ids: list = []
+    aux_values: list = []
+    aux_groups = np.zeros(0, dtype=np.int64)
+    aux_positions = np.zeros(0, dtype=np.int64)
     slot_bytes = np.empty((n, m), dtype=object)
     slot_lengths = np.zeros((n, m), dtype=np.int64)
     edge_groups = np.zeros(0, dtype=np.int64)
     edge_positions = np.zeros(0, dtype=np.int64)
+    # The children an inferred edge was expanded from, to file as KG nodes:
+    # (node, group, position among the result's edge entries)
+    child_nodes: list = []
     if m and num_paths:
         sub = pa_fwd_eidx[np.ix_(occ_rows, edge_cols)].reshape(-1)
         ent_group = np.repeat(occ_group, m)
@@ -845,7 +916,18 @@ def _single_path_json(
         # qedge, which is that order already when every result has one path.
         multi = sizes[ent_group] > 1
         if multi.any():
-            order = np.lexsort((ent_path, ent_col, ent_group))
+            # Paths come group by group, so each entry's place is counted
+            # rather than sorted for: after the entries of earlier groups
+            # and of its own group's earlier qedges.
+            group_first = np.searchsorted(occ_group, occ_group, side="left")
+            group_size = sizes[occ_group]
+            place = (
+                np.repeat(group_first * m, m)
+                + ent_col * np.repeat(group_size, m)
+                + np.repeat(np.arange(num_paths) - group_first, m)
+            )
+            order = np.empty(len(ent_group), dtype=np.int64)
+            order[place] = np.arange(len(ent_group))
             multi = multi[order]
         else:
             order = np.arange(len(ent_group))
@@ -854,18 +936,15 @@ def _single_path_json(
             # the first one met.
             cand = order[multi]
             content = _content_key_ids(graph, sub[cand], lightweight)
-            keys = np.stack(
+            first_at = _first_of_each_key(
                 [
-                    ent_group[cand],
-                    ent_col[cand],
+                    ent_group[cand] * m + ent_col[cand],
                     stored_subj[cand],
-                    preds[cand],
                     stored_obj[cand],
+                    preds[cand],
                     content,
-                ],
-                axis=1,
+                ]
             )
-            _, first_at = np.unique(keys, axis=0, return_index=True)
             dropped = np.ones(len(cand), dtype=np.bool_)
             dropped[first_at] = False
             keep = np.ones(len(order), dtype=np.bool_)
@@ -873,13 +952,101 @@ def _single_path_json(
             order = order[keep]
         ent = order
         ent_g = ent_group[ent]
+        num_entries = len(ent)
+
+        # Where each entry comes among its result's entries (qedge, then
+        # binding order, as the loop files them).
+        group_start = np.searchsorted(ent_g, ent_g, side="left")
+        ent_position = np.arange(num_entries) - group_start
+
+        # Each entry's subclass edge at either end (subject, object): the
+        # one on the entry's own path, a child having one subclass match per
+        # superclass.  And the ends of the edge inferred from it: an end
+        # that was expanded becomes its superclass, child or not.
+        sc_edge = np.full((num_entries, 2), -1, dtype=np.int64)
+        sc_child = np.zeros((num_entries, 2), dtype=np.int64)
+        sc_parent = np.zeros((num_entries, 2), dtype=np.int64)
+        sc_pred = np.zeros((num_entries, 2), dtype=np.int64)
+        ent_subj = stored_subj[ent]
+        ent_obj = stored_obj[ent]
+        inferred_subj = ent_subj.copy()
+        inferred_obj = ent_obj.copy()
+        if inferred_json:
+            ent_row = occ_rows[ent_path[ent]]
+            ent_inverse = inverse[ent]
+            ent_j = ent_col[ent]
+            for j, ends in enumerate(attached_cols or []):
+                at = np.flatnonzero(ent_j == j)
+                if not len(at):
+                    continue
+                at_rows = ent_row[at]
+                child_cols = (subj_cols[j], obj_cols[j])
+                for end, attached in enumerate(ends):
+                    if attached is None:
+                        continue
+                    sc_col, parent_col = attached
+                    child = pa_nodes[at_rows, child_cols[end]]
+                    parent = pa_nodes[at_rows, parent_col]
+                    sc_edge[at, end] = np.where(
+                        child != parent, pa_fwd_eidx[at_rows, sc_col], -1
+                    )
+                    sc_child[at, end] = child
+                    sc_parent[at, end] = parent
+                    sc_pred[at, end] = pa_preds[at_rows, sc_col]
+                    # The query's subject end is the stored subject unless
+                    # the edge was matched through its inverse.
+                    is_stored_subj = ent_inverse[at] == (end == 1)
+                    inferred_subj[at[is_stored_subj]] = parent[is_stored_subj]
+                    inferred_obj[at[~is_stored_subj]] = parent[~is_stored_subj]
+        has_sc = sc_edge >= 0
+        composite_at = np.flatnonzero(has_sc.any(axis=1))
+        for end in range(2):
+            expanded = has_sc[:, end]
+            stored_parent = graph.fwd_targets[sc_edge[expanded, end]]
+            if (stored_parent != sc_parent[expanded, end]).any():
+                # A subclass match deeper than one hop stands for a chain of
+                # edges by its last one, which does not end on the
+                # superclass: what the loop makes of that is left to it.
+                return without_inferred()
+
+        # Every real edge the results file, in filing order: each entry's
+        # own edge, then its subclass edges (subject end, object end), with
+        # the place it takes among its result's KG edges.  The inferred
+        # edge comes after them.
+        app_edge = [sub[ent]]
+        app_group = [ent_g]
+        app_position = [ent_position * 4]
+        app_pred = [preds[ent]]
+        app_subj = [ent_subj]
+        app_obj = [ent_obj]
+        for end in range(2):
+            at = np.flatnonzero(has_sc[:, end])
+            if not len(at):
+                continue
+            app_edge.append(sc_edge[at, end])
+            app_group.append(ent_g[at])
+            app_position.append(ent_position[at] * 4 + 1 + end)
+            app_pred.append(sc_pred[at, end])
+            app_subj.append(sc_child[at, end])
+            app_obj.append(sc_parent[at, end])
+            child_nodes.append(
+                (sc_child[at, end], ent_g[at], ent_position[at] * 2 + end)
+            )
+        all_edge = np.concatenate(app_edge)
+        all_group = np.concatenate(app_group)
+        all_position = np.concatenate(app_position)
+        if len(app_edge) > 1:
+            filing = _merge_order(all_group, all_position)
+        else:
+            filing = np.arange(num_entries)
 
         # Each distinct edge's ID, and its KG entry built once, from its
         # first appearance.
         u_edges, e_first, e_inv = np.unique(
-            sub[ent], return_index=True, return_inverse=True
+            all_edge[filing], return_index=True, return_inverse=True
         )
-        e_inv = e_inv.reshape(-1)
+        edge_of = np.empty(len(filing), dtype=np.int64)
+        edge_of[filing] = e_inv.reshape(-1)
         len_edges = store.lengths(u_edges) if store is not None else len_edges
         if store is not None and len(u_edges):
             spans = store.get_json_batch(u_edges)
@@ -887,10 +1054,10 @@ def _single_path_json(
             enc_edges[:] = spans
             edge_ids = store.decode(spans)
             del spans
-        at = ent[e_first]
-        first_preds = preds[at].tolist()
-        first_subj = stored_subj[at].tolist()
-        first_obj = stored_obj[at].tolist()
+        at = filing[e_first]
+        first_preds = np.concatenate(app_pred)[at].tolist()
+        first_subj = np.concatenate(app_subj)[at].tolist()
+        first_obj = np.concatenate(app_obj)[at].tolist()
         cache = minimal_edges if lightweight else edge_templates
         for i, fwd_eidx in enumerate(u_edges.tolist()):
             edge = cache.get(fwd_eidx)
@@ -912,14 +1079,87 @@ def _single_path_json(
                     )
                 cache[fwd_eidx] = edge
             edge_values.append(edge)
+        edge_groups = all_group[at]
+        edge_positions = all_position[at]
         deadline.check("response building")
 
-        # Where each edge is first filed: its result, and its place among
-        # the result's edges (qedge, then binding order, as the loop files).
-        group_start = np.searchsorted(ent_g, ent_g, side="left")
-        ent_position = np.arange(len(ent)) - group_start
-        edge_groups = ent_g[e_first]
-        edge_positions = ent_position[e_first]
+        # What each entry binds: its edge, or the edge inferred from it.
+        base_of = edge_of[:num_entries]
+        ent_bytes = enc_edges[base_of]
+        ent_lengths = len_edges[base_of]
+        if len(composite_at):
+            # An inferred edge is one per distinct (edge, subclass edges).
+            sc_of = np.full((num_entries, 2), -1, dtype=np.int64)
+            taken = num_entries
+            for end in range(2):
+                count = int(has_sc[:, end].sum())
+                sc_of[has_sc[:, end], end] = edge_of[taken : taken + count]
+                taken += count
+            # The support graph lists the subclass edges there are, in end
+            # order: one at the object end alone comes first, as one at the
+            # subject end alone does.
+            object_only = ~has_sc[:, 0]
+            sc_of[object_only, 0] = sc_of[object_only, 1]
+            sc_of[object_only, 1] = -1
+            radix = len(u_edges) + 1
+            key = base_of[composite_at]
+            for end in range(2):
+                if (sc_of[composite_at, end] >= 0).any():
+                    _, key = np.unique(
+                        key * radix + sc_of[composite_at, end] + 1,
+                        return_inverse=True,
+                    )
+                    key = key.reshape(-1)
+            _, c_first, c_inv = np.unique(key, return_index=True, return_inverse=True)
+            c_at = composite_at[c_first]
+            parts = zip(
+                base_of[c_at].tolist(),
+                sc_of[c_at].tolist(),
+                inferred_subj[c_at].tolist(),
+                inferred_obj[c_at].tolist(),
+            )
+            composite_ids: list = []
+            composite_json: list = []
+            for base, sc_edges, subj_idx, obj_idx in parts:
+                members = [base] + [e for e in sc_edges if e >= 0]
+                member_ids = [edge_ids[e] for e in members]
+                composite_id = "_".join(member_ids)
+                aux_graph_id = f"aux_{composite_id}"
+                composite_ids.append(composite_id)
+                # Each ID's JSON without its quotes is its escaped text,
+                # and the escaped texts joined are the joined ID's.
+                composite_json.append(
+                    b'"' + b"_".join([enc_edges[e][1:-1] for e in members]) + b'"'
+                )
+                aux_ids.append(aux_graph_id)
+                aux_values.append({"edges": member_ids})
+                edge_values.append(
+                    _inferred_edge(
+                        edge_values[base],
+                        node_id_cache[subj_idx],
+                        node_id_cache[obj_idx],
+                        aux_graph_id,
+                    )
+                )
+            distinct = set(composite_ids)
+            if len(distinct) != len(composite_ids) or not distinct.isdisjoint(edge_ids):
+                # Two inferred edges, or one and a real edge, whose IDs
+                # spell the same: which the entry holds depends on the order
+                # results are built in, so the loop builds these results.
+                return without_inferred()
+            edge_ids = edge_ids + composite_ids
+            aux_groups = ent_g[c_at]
+            aux_positions = ent_position[c_at]
+            edge_groups = np.concatenate([edge_groups, aux_groups])
+            edge_positions = np.concatenate([edge_positions, aux_positions * 4 + 3])
+            enc_composite = np.empty(len(composite_json), dtype=object)
+            enc_composite[:] = composite_json
+            c_inv = c_inv.reshape(-1)
+            ent_bytes[composite_at] = enc_composite[c_inv]
+            ent_lengths[composite_at] = np.fromiter(
+                map(len, composite_json), dtype=np.int64, count=len(composite_json)
+            )[c_inv]
+            deadline.check("response building")
 
         # Each binding's IDs, as the JSON between its brackets.
         slot = np.searchsorted(fast_groups, ent_g) * m + ent_col[ent]
@@ -929,23 +1169,57 @@ def _single_path_json(
         flat_lengths = slot_lengths.reshape(-1)
         single = run_sizes == 1
         one = run_starts[single]
-        flat_bytes[slot[one]] = enc_edges[e_inv[one]]
-        flat_lengths[slot[one]] = len_edges[e_inv[one]]
-        for start, size in zip(
-            run_starts[~single].tolist(), run_sizes[~single].tolist()
-        ):
-            ids = enc_edges[e_inv[start : start + size]].tolist()
-            joined = b",".join(ids)
-            flat_bytes[slot[start]] = joined
-            flat_lengths[slot[start]] = len(joined)
+        flat_bytes[slot[one]] = ent_bytes[one]
+        flat_lengths[slot[one]] = ent_lengths[one]
+        several = run_starts[~single]
+        if len(several):
+            id_list = ent_bytes.tolist()
+            runs_joined = [
+                b",".join(id_list[start : start + size])
+                for start, size in zip(several.tolist(), run_sizes[~single].tolist())
+            ]
+            joined_runs = np.empty(len(runs_joined), dtype=object)
+            joined_runs[:] = runs_joined
+            flat_bytes[slot[several]] = joined_runs
+            flat_lengths[slot[several]] = np.fromiter(
+                map(len, runs_joined), dtype=np.int64, count=len(runs_joined)
+            )
+            del id_list, runs_joined, joined_runs
         deadline.check("response building")
 
-    node_matrix = pa_nodes[np.ix_(fast_rows, [col for col, _q in node_cols])]
-    u_nodes, n_first, n_inv = np.unique(
-        node_matrix.reshape(-1), return_index=True, return_inverse=True
-    )
-    n_inv = n_inv.reshape(-1)
+    # The KG nodes each result files, in filing order: per qnode its node on
+    # the first path, then the node it is bound to if that is another (its
+    # superclass); then, with its edges, the children they were expanded from.
+    filed_cols: list = []
+    for col, _q, bound_col in node_cols:
+        filed_cols.append(col)
+        if bound_col != col:
+            filed_cols.append(bound_col)
+    width = len(filed_cols)
+    filed = pa_nodes[np.ix_(fast_rows, filed_cols)].reshape(-1)
+    if child_nodes:
+        all_nodes = np.concatenate([filed] + [c[0] for c in child_nodes])
+        node_group = np.concatenate(
+            [np.repeat(fast_groups, width)] + [c[1] for c in child_nodes]
+        )
+        node_position = np.concatenate(
+            [np.tile(np.arange(width), n)] + [c[2] + width for c in child_nodes]
+        )
+        filing = _merge_order(node_group, node_position)
+        u_nodes, n_first = np.unique(all_nodes[filing], return_index=True)
+        n_first = filing[n_first]
+        node_groups = node_group[n_first]
+        node_positions = node_position[n_first]
+    else:
+        u_nodes, n_first = np.unique(filed, return_index=True)
+        node_groups = (
+            fast_groups[n_first // width] if width else np.zeros(0, dtype=np.int64)
+        )
+        node_positions = n_first % width if width else np.zeros(0, dtype=np.int64)
     node_ids = [node_id_cache[i] for i in u_nodes.tolist()]
+    # The node each qnode is bound to, as an index into the distinct nodes
+    bound = pa_nodes[np.ix_(fast_rows, [bound_col for _c, _q, bound_col in node_cols])]
+    n_inv = np.searchsorted(u_nodes, bound.reshape(-1))
 
     def encoded(ids: list) -> tuple[np.ndarray, np.ndarray]:
         enc = np.empty(len(ids), dtype=object)
@@ -962,7 +1236,7 @@ def _single_path_json(
         return encoded + b':{"ids":[\x00]}'
 
     template = (
-        b'{"node_bindings":{' + b",".join(binding(q) for _c, q in node_cols) + b"}"
+        b'{"node_bindings":{' + b",".join(binding(q) for _c, q, _b in node_cols) + b"}"
     )
     if m:
         template += (
@@ -1019,11 +1293,92 @@ def _single_path_json(
         "nodes": (
             node_ids,
             [node_cache[i] for i in u_nodes.tolist()],
-            fast_groups[n_first // k] if k else np.zeros(0, dtype=np.int64),
-            n_first % k if k else np.zeros(0, dtype=np.int64),
+            node_groups,
+            node_positions,
         ),
         "edges": (edge_ids, edge_values, edge_groups, edge_positions),
+        "aux": (aux_ids, aux_values, aux_groups, aux_positions),
     }
+
+
+def _inferred_edge(edge: dict, subject: str, obj: str, aux_graph_id: str) -> dict:
+    """The Edge inferred from *edge* through subclass expansion.
+
+    It restates the edge, its qualifiers included, between *subject* and
+    *obj* -- the edge's own ends with each expanded child swapped for its
+    superclass, the way the edge is stored -- and is supported by the
+    auxiliary graph *aux_graph_id*.
+    """
+    inferred_edge = {
+        "subject": subject,
+        "predicate": edge["predicate"],
+        "object": obj,
+        # TRAPI 2.0 Edge properties, not attributes
+        "knowledge_level": "logical_entailment",
+        "agent_type": "automated_agent",
+        "attributes": [
+            {
+                "attribute_type_id": "biolink:support_graphs",
+                "value": [aux_graph_id],
+            },
+        ],
+        "sources": [
+            {
+                "resource_id": settings.infores,
+                "resource_role": "aggregator_knowledge_source",
+                "upstream_resource_ids": [settings.subclass_inference_infores],
+            },
+            {
+                "resource_id": settings.subclass_inference_infores,
+                "resource_role": "primary_knowledge_source",
+                # No upstream_resource_ids: a primary knowledge source has
+                # nothing upstream, and 2.0 gives the property a minItems
+                # of 1.
+            },
+        ],
+    }
+    if "qualifiers" in edge:
+        inferred_edge["qualifiers"] = edge["qualifiers"]
+    return inferred_edge
+
+
+def _first_of_each_key(columns: list) -> np.ndarray:
+    """Where each distinct row of *columns* (integer arrays, read side by
+    side as rows) first appears, ascending.
+
+    The columns are folded into one integer a column at a time, renumbering
+    the distinct values so far so that the product never outgrows int64:
+    sorts of integers, where ``np.unique(axis=0)`` compares rows as bytes.
+
+    >>> _first_of_each_key(
+    ...     [np.array([7, 7, 2, 7, 2]), np.array([1, 1, 5, 3, 5])]
+    ... ).tolist()
+    [0, 2, 3]
+    """
+    key = columns[0].astype(np.int64)
+    for column in columns[1:]:
+        _, key = np.unique(key, return_inverse=True)
+        column = column.astype(np.int64)
+        low = int(column.min(initial=0))
+        span = int(column.max(initial=0)) - low + 1
+        key = key.reshape(-1) * span + (column - low)
+    _, first_at = np.unique(key, return_index=True)
+    first: np.ndarray = np.sort(first_at)
+    return first
+
+
+def _merge_order(major: np.ndarray, minor: np.ndarray) -> np.ndarray:
+    """The order sorting by (*major*, *minor*), both non-negative.
+
+    One stable sort of a combined key, which is a merge when the input is a
+    few sorted runs laid end to end -- as filing entries are, a run per kind.
+
+    >>> _merge_order(np.array([0, 2, 0, 1]), np.array([4, 0, 1, 9])).tolist()
+    [2, 0, 3, 1]
+    """
+    span = int(minor.max(initial=0)) + 1
+    order: np.ndarray = np.argsort(major.astype(np.int64) * span + minor, kind="stable")
+    return order
 
 
 def _file_in_first_seen_order(
@@ -1040,6 +1395,11 @@ def _file_in_first_seen_order(
     Each key goes in once, at its first appearance across both.
     """
     keys, values, groups, positions = fast
+    if not loop and not target:
+        # Nothing of the loop's to interleave, and each key is listed once.
+        for i in _merge_order(groups, positions).tolist():
+            target[keys[i]] = values[i]
+        return
     loop_keys = list(loop)
     all_keys = list(keys) + loop_keys
     all_values = list(values) + list(loop.values())
@@ -1241,8 +1601,8 @@ def _build_response(
     Args:
         attributes_as_json: Give each real edge its stored attributes JSON as
             ``bytes`` (see ``lookup``).
-        results_as_json: Write single-path results as JSON ``bytes`` (see
-            ``lookup``).
+        results_as_json: Write results as JSON ``bytes`` where
+            ``_single_path_json`` can (see ``lookup``).
 
     Returns:
         The number of results built (``bytes`` entries hold several).
@@ -1475,6 +1835,25 @@ def _build_response(
     ]
     minimal_edges: dict[int, InFlightEdge] = {}
 
+    # For _single_path_json: per plain edge column, the subclass edge column
+    # and superclass node column of its subject end and of its object end,
+    # where that qnode was subclass-expanded.
+    attached_ends: list = []
+    for _col, qedge_id, _subj_col_e, _obj_col_e in plain_edge_cols:
+        ends: dict = dict.fromkeys(("subject", "object"))
+        for which_end, sc_edge_id, sc_qnode_id in qedge_attached_subclass.get(
+            qedge_id, ()
+        ):
+            ends[which_end] = (
+                qedge_to_col.get(sc_edge_id),
+                qnode_to_col.get(sc_qnode_id),
+            )
+        attached_ends.append((ends["subject"], ends["object"]))
+    # An expansion with no column of its own leaves these to the loop.
+    attached_cols: Optional[list] = attached_ends
+    if any(None in end for ends in attached_ends for end in ends if end):
+        attached_cols = None
+
     # One ``{"ids": [x]}`` binding per bound ID, shared by every result that
     # binds x through a single-ID node binding or a fast-path edge binding:
     # on a multi-million-result query that is millions fewer dicts and lists
@@ -1504,12 +1883,17 @@ def _build_response(
             pa_via_inv=pa_via_inv,
             pa_fwd_eidx=pa_fwd_eidx,
             node_cols=[
-                (col, col_to_qnode[col])
+                (
+                    col,
+                    col_to_qnode[col],
+                    qnode_to_col.get(qnode_to_superclass.get(col_to_qnode[col]), col),
+                )
                 for col in range(pa_num_node_cols)
                 if col_to_qnode[col] not in superclass_qnodes
             ],
             plain_edge_cols=plain_edge_cols,
             subclass_col_ends=subclass_col_ends,
+            attached_cols=attached_cols,
             node_id_cache=node_id_cache,
             node_cache=node_cache,
             idx_to_predicate=idx_to_predicate,
@@ -1534,8 +1918,8 @@ def _build_response(
                     g_starts[dict_groups].tolist(), g_sizes[dict_groups].tolist()
                 )
             ]
-            final_nodes, final_edges = kg_nodes, kg_edges
-            kg_nodes, kg_edges = {}, {}
+            final_nodes, final_edges, final_aux = kg_nodes, kg_edges, aux_graphs
+            kg_nodes, kg_edges, aux_graphs = {}, {}, {}
             results_out = []
             marks = []
 
@@ -1567,7 +1951,7 @@ def _build_response(
 
         first_nodes = rows_nodes[0]
         if marks is not None:
-            marks.append((len(kg_nodes), len(kg_edges)))
+            marks.append((len(kg_nodes), len(kg_edges), len(aux_graphs)))
 
         result: dict[str, Any] = {
             "node_bindings": {},
@@ -1907,46 +2291,16 @@ def _build_response(
                             subject_end, object_end = "subject", "object"
                             if edge.get("_matched_inverse"):
                                 subject_end, object_end = "object", "subject"
-                            inferred_edge = {
-                                "subject": superclass_node_overrides.get(
+                            kg_edges[composite_edge_id] = _inferred_edge(
+                                edge,
+                                superclass_node_overrides.get(
                                     subject_end, edge["subject"]
                                 ),
-                                "predicate": edge["predicate"],
-                                "object": superclass_node_overrides.get(
+                                superclass_node_overrides.get(
                                     object_end, edge["object"]
                                 ),
-                                # TRAPI 2.0 Edge properties, not attributes
-                                "knowledge_level": "logical_entailment",
-                                "agent_type": "automated_agent",
-                                "attributes": [
-                                    {
-                                        "attribute_type_id": "biolink:support_graphs",
-                                        "value": [aux_graph_id],
-                                    },
-                                ],
-                                "sources": [
-                                    {
-                                        "resource_id": settings.infores,
-                                        "resource_role": "aggregator_knowledge_source",
-                                        "upstream_resource_ids": [
-                                            settings.subclass_inference_infores
-                                        ],
-                                    },
-                                    {
-                                        "resource_id": (
-                                            settings.subclass_inference_infores
-                                        ),
-                                        "resource_role": "primary_knowledge_source",
-                                        # No upstream_resource_ids: a primary
-                                        # knowledge source has nothing
-                                        # upstream, and 2.0 gives the property
-                                        # a minItems of 1.
-                                    },
-                                ],
-                            }
-                            if "qualifiers" in edge:
-                                inferred_edge["qualifiers"] = edge["qualifiers"]
-                            kg_edges[composite_edge_id] = inferred_edge
+                                aux_graph_id,
+                            )
 
                         _append_edge_binding(binding, bound_kg_ids, composite_edge_id)
                     else:
@@ -1967,7 +2321,7 @@ def _build_response(
     if fast_json is not None and marks is not None:
         # The JSON results and the loop's, together in group order; KG
         # entries filed in first-appearance order across both.
-        marks.append((len(kg_nodes), len(kg_edges)))
+        marks.append((len(kg_nodes), len(kg_edges), len(aux_graphs)))
         results = response["message"]["results"]
         entries = fast_json["entries"]
         ei = 0
@@ -1978,10 +2332,11 @@ def _build_response(
             results.append(result)
         results.extend(entry for _end, entry in entries[ei:])
         num_results += fast_json["num_fast"]
-        filed = np.array(marks, dtype=np.int64).reshape(-1, 2)
+        filed = np.array(marks, dtype=np.int64).reshape(-1, 3)
         for target, fast, loop, column in (
             (final_nodes, fast_json["nodes"], kg_nodes, 0),
             (final_edges, fast_json["edges"], kg_edges, 1),
+            (final_aux, fast_json["aux"], aux_graphs, 2),
         ):
             loop_groups = np.repeat(dict_groups, np.diff(filed[:, column]))
             _file_in_first_seen_order(target, fast, loop, loop_groups)
