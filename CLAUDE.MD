@@ -334,6 +334,16 @@ Two rules follow:
   its place in the edge.  `tests/test_edge_attributes_json.py` checks both
   modes serialize to the same bytes.
 
+**A subclass match stands for a chain of edges.**  `query_subclass_edge`
+keeps one edge per match, the one out of the child; with `subclass_depth`
+above 1 that edge may end at a class in between.  The response is built
+from the whole chain (`_subclass_chains` reads the rest back from the same
+walk): every `subclass_of` edge goes in the KG as stored, with the classes
+in between (on no path, so `_build_response` fetches their data through
+`PathArrays.cache_nodes`), and the support graph lists the base edge then
+the chain, child to superclass.  Never emit a match's one edge as if it ran
+from the child to the superclass.  `tests/test_subclass_depth.py` covers it.
+
 **Plain results are written straight to JSON.**  The server also calls
 `lookup(..., results_as_json=True)`.  `_single_path_json` writes results all
 at once rather than building them one by one -- single-path results (the
@@ -352,9 +362,8 @@ results become single `bytes` entries of `message["results"]`, among the
 results the per-group loop still builds as dicts (edges without IDs,
 ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.
 The writer hands inferred results back to the loop, whole query at a time,
-when a subclass match is deeper than one hop (its stored edge does not end
-at the superclass) or two different combinations would share a composite
-edge id.  The rules:
+when two different combinations would share a composite edge id or a chain
+edge has no ID.  The rules:
 - **Read or change results through `gandalf.trapi.response_results(response)`**
   (response annotator plugins included), which decodes them in place.
 - **Output stays byte-identical to the dict path**, results and

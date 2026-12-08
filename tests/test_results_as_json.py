@@ -536,19 +536,51 @@ def test_same_bytes_without_inferred_json(
     _check(monkeypatch, graph, query[name], bmt, 4096, dehydrated=dehydrated)
 
 
-def test_deeper_subclass_matches_are_left_to_the_loop(
-    monkeypatch, graph, bmt
+DEEP_QUERIES = {
+    # T2D is a subclass of diabetes mellitus, itself a subclass of
+    # MONDO:0004995: an edge to T2D is two subclass_of edges below it.
+    "two_deep": ["MONDO:0004995"],
+    # ...and one below diabetes mellitus, pinned too, by the first of them.
+    "two_deep_and_one_deep": ["MONDO:0004995", "MONDO:0005015"],
+}
+
+
+@pytest.mark.parametrize("dehydrated", [False, True])
+@pytest.mark.parametrize("name", list(DEEP_QUERIES))
+def test_deeper_subclass_matches_are_written_as_json(
+    monkeypatch, graph, bmt, name, dehydrated
 ):  # noqa: F811
-    """A subclass match two hops deep stands for a chain of edges by its last
-    one, which does not end on the superclass, so the loop builds it."""
+    """A subclass match two edges deep is written as JSON too, with its
+    whole chain of subclass_of edges."""
     query = _query(
-        {"n0": {"ids": [METFORMIN]}, "n1": {"ids": ["MONDO:0004995"]}},
+        {"n0": {"ids": [METFORMIN]}, "n1": {"ids": DEEP_QUERIES[name]}},
+        {"e0": _edge("n0", "n1", "biolink:treats")},
+    )
+    _check(
+        monkeypatch, graph, query, bmt, 4096, subclass_depth=2, dehydrated=dehydrated
+    )
+    response = lookup(
+        graph,
+        query,
+        bmt=bmt,
+        results_as_json=True,
+        subclass_depth=2,
+        dehydrated=dehydrated,
+    )
+    results = response["message"]["results"]
+    assert results and all(type(r) is bytes for r in results)
+
+
+@pytest.mark.parametrize("name", list(DEEP_QUERIES))
+def test_same_bytes_with_deeper_matches_left_to_the_loop(
+    monkeypatch, graph, bmt, name
+):  # noqa: F811
+    monkeypatch.setattr(lookup_module, "_INFERRED_JSON", False)
+    query = _query(
+        {"n0": {"ids": [METFORMIN]}, "n1": {"ids": DEEP_QUERIES[name]}},
         {"e0": _edge("n0", "n1", "biolink:treats")},
     )
     _check(monkeypatch, graph, query, bmt, 4096, subclass_depth=2)
-    response = lookup(graph, query, bmt=bmt, results_as_json=True, subclass_depth=2)
-    results = response["message"]["results"]
-    assert results and all(type(r) is dict for r in results)
 
 
 def test_inferred_edge_ids_that_collide_are_left_to_the_loop(

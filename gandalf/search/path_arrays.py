@@ -24,6 +24,7 @@ class PathArrays:
         "num_node_cols",
         "num_edges",
         "lightweight",
+        "cache_nodes",
     )
 
     def __init__(
@@ -43,6 +44,7 @@ class PathArrays:
         num_node_cols,
         num_edges,
         lightweight,
+        cache_nodes=None,
     ):
         self.paths_nodes = paths_nodes
         self.paths_preds = paths_preds
@@ -58,6 +60,9 @@ class PathArrays:
         self.num_node_cols = num_node_cols
         self.num_edges = num_edges
         self.lightweight = lightweight
+        # Fills node_cache and node_id_cache for more nodes (an array of
+        # node indices), the way the path nodes' entries were built.
+        self.cache_nodes = cache_nodes
 
     def __len__(self):
         return len(self.paths_nodes)
