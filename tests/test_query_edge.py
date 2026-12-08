@@ -359,3 +359,141 @@ def test_subclass_edge_matches(graph):
     self_match = query_subclass_edge(graph, None, np.array([top]), 0)
     assert self_match.fwd_edge_idx.tolist() == [-1]
     assert len(query_subclass_edge(graph, None, None, 2)) == 0
+
+
+def _read_from_sources(graph, sources, targets):
+    """Every stored edge from one of *sources* to one of *targets*, as
+    ``(subj, obj, fwd_edge_idx)``: source by source as given, each one's
+    edges as the forward CSR stores them."""
+    targets = set(targets)
+    return [
+        (source, int(graph.fwd_targets[pos]), pos)
+        for source in dict.fromkeys(sources)
+        for pos in range(
+            int(graph.fwd_offsets[source]), int(graph.fwd_offsets[source + 1])
+        )
+        if int(graph.fwd_targets[pos]) in targets
+    ]
+
+
+def test_both_pinned_order_does_not_depend_on_the_side_read(graph):
+    """Both-pinned matches come as if read from the nodes they leave --
+    direct ones start by start, inverse ones end by end -- whichever end
+    had fewer edges and was actually read."""
+    out_degree = np.diff(graph.fwd_offsets)
+    in_degree = np.diff(graph.rev_offsets)
+    sides_read = set()
+    for seed in range(60):
+        rng = np.random.default_rng(seed)
+        starts = rng.choice(graph.num_nodes, rng.integers(1, 8)).tolist()
+        ends = rng.choice(graph.num_nodes, rng.integers(1, 8)).tolist()
+        sides_read.add(bool(out_degree[starts].sum() <= in_degree[ends].sum()))
+
+        matches = query_edge(
+            graph, starts, ends, [], [], [], EdgeConstraints(), inverse_predicates=[]
+        )
+
+        found = list(
+            zip(
+                matches.subj.tolist(),
+                matches.obj.tolist(),
+                matches.fwd_edge_idx.tolist(),
+                matches.via_inverse.tolist(),
+            )
+        )
+        direct = [m + (False,) for m in _read_from_sources(graph, starts, ends)]
+        inverse = [m + (True,) for m in _read_from_sources(graph, ends, starts)]
+        assert found == direct + inverse
+    assert sides_read == {True, False}, "both sides must have been exercised"
+
+
+def _hierarchy_graph(tmp_path, parents_of):
+    """A graph of ``child subclass_of parent`` edges, one per listed parent
+    (a parent listed twice gives two edges)."""
+    import json
+
+    from gandalf.loader import build_graph_from_jsonl
+
+    nodes = sorted({n for c, ps in parents_of.items() for n in [c, *ps]})
+    (tmp_path / "nodes.jsonl").write_text(
+        "".join(
+            json.dumps({"id": n, "name": n, "category": ["biolink:Disease"]}) + "\n"
+            for n in nodes
+        )
+    )
+    (tmp_path / "edges.jsonl").write_text(
+        "".join(
+            json.dumps(
+                {
+                    "id": f"{child}-{parent}-{i}",
+                    "subject": child,
+                    "predicate": "biolink:subclass_of",
+                    "object": parent,
+                    "sources": [
+                        {
+                            "resource_id": "infores:mondo",
+                            "resource_role": "primary_knowledge_source",
+                        }
+                    ],
+                    "knowledge_level": "knowledge_assertion",
+                    "agent_type": "manual_agent",
+                }
+            )
+            + "\n"
+            for child, parents in parents_of.items()
+            for i, parent in enumerate(parents)
+        )
+    )
+    return build_graph_from_jsonl(
+        str(tmp_path / "edges.jsonl"), str(tmp_path / "nodes.jsonl")
+    )
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2, 3, 6])
+@pytest.mark.parametrize(
+    "roots",
+    [["X:A"], ["X:B", "X:A"], ["X:A", "X:D", "X:A"], ["X:E"], ["X:C", "X:G", "X:B"]],
+)
+def test_subclass_edge_walks_every_superclass_level_by_level(tmp_path, roots, depth):
+    """Each superclass matches itself, then its descendants one level at a
+    time, each once, through an edge from the level before -- with diamonds,
+    shortcuts, parallel edges and a cycle in the hierarchy, and several
+    superclasses (one of them twice) walked together."""
+    graph = _hierarchy_graph(
+        tmp_path,
+        {
+            "X:B": ["X:A", "X:A"],  # parallel edges
+            "X:C": ["X:A"],
+            "X:D": ["X:B", "X:C", "X:A"],  # a diamond, and a shortcut to the top
+            "X:E": ["X:D"],
+            "X:F": ["X:E", "X:C"],
+            "X:G": ["X:F"],
+            "X:A": ["X:G"],  # a cycle
+        },
+    )
+    root_idxes = [graph.get_node_idx(root) for root in roots]
+    children_of: dict[int, set[int]] = {}
+    for child in range(graph.num_nodes):
+        for pos in range(
+            int(graph.fwd_offsets[child]), int(graph.fwd_offsets[child + 1])
+        ):
+            children_of.setdefault(int(graph.fwd_targets[pos]), set()).add(child)
+
+    matches = query_subclass_edge(graph, None, np.array(root_idxes), depth)
+
+    found = list(
+        zip(matches.subj.tolist(), matches.obj.tolist(), matches.fwd_edge_idx.tolist())
+    )
+    for root in root_idxes:
+        # This superclass's matches are the next ones, level by level
+        level, seen = {root}, {root}
+        assert found.pop(0) == (root, root, -1)
+        for _hop in range(depth):
+            level = {c for node in level for c in children_of.get(node, ())} - seen
+            seen |= level
+            rows, found = found[: len(level)], found[len(level) :]
+            assert {child for child, _obj, _fwd in rows} == level
+            for child, obj, fwd in rows:
+                assert obj == root
+                assert graph.fwd_offsets[child] <= fwd < graph.fwd_offsets[child + 1]
+    assert found == []

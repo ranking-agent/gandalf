@@ -67,12 +67,16 @@ class EdgeMatches:
     @property
     def query_subj(self) -> np.ndarray:
         """Each match's node on the query edge's subject side."""
+        if not self.via_inverse.any():
+            return self.subj
         subjects: np.ndarray = np.where(self.via_inverse, self.obj, self.subj)
         return subjects
 
     @property
     def query_obj(self) -> np.ndarray:
         """Each match's node on the query edge's object side."""
+        if not self.via_inverse.any():
+            return self.obj
         objects: np.ndarray = np.where(self.via_inverse, self.subj, self.obj)
         return objects
 
