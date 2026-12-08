@@ -6,7 +6,7 @@ import time
 import uuid
 import weakref
 from collections import defaultdict
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 import numpy as np
 import orjson
@@ -29,6 +29,7 @@ from gandalf.query_planner import get_next_qedge, remove_orphaned
 from translator_tom.model_dicts import QueryDict
 
 from gandalf.trapi import (
+    EMPTY_FORBIDDEN_EDGE_PROPERTIES,
     Deadline,
     InFlightEdge,
     QueryTimeout,
@@ -667,7 +668,9 @@ def _group_layout(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]
             np.array([len(keys)], dtype=np.int64),
         )
     _, first_rows, group_of_row = np.unique(
-        keys, axis=0, return_index=True, return_inverse=True
+        _fold_keys([keys[:, j] for j in range(keys.shape[1])]),
+        return_index=True,
+        return_inverse=True,
     )
     group_of_row = group_of_row.reshape(-1)
     rank = np.empty(len(first_rows), dtype=np.int64)
@@ -1059,7 +1062,24 @@ def _single_path_json(
         first_subj = np.concatenate(app_subj)[at].tolist()
         first_obj = np.concatenate(app_obj)[at].tolist()
         cache = minimal_edges if lightweight else edge_templates
-        for i, fwd_eidx in enumerate(u_edges.tolist()):
+        if not cache:
+            # Nothing built yet to reuse: all the edges at once.
+            stored = (
+                [idx_to_predicate[p] for p in first_preds],
+                [node_id_cache[n] for n in first_subj],
+                [node_id_cache[n] for n in first_obj],
+            )
+            if lightweight:
+                edge_values = _minimal_edges(graph, u_edges, *stored)
+            else:
+                edge_values = _full_edges(
+                    graph, u_edges, *stored, edge_detail_map, edge_urls_map
+                )
+            cache.update(zip(u_edges.tolist(), edge_values))
+            u_edge_list: list = []
+        else:
+            u_edge_list = u_edges.tolist()
+        for i, fwd_eidx in enumerate(u_edge_list):
             edge = cache.get(fwd_eidx)
             if edge is None:
                 predicate = idx_to_predicate[first_preds[i]]
@@ -1342,6 +1362,37 @@ def _inferred_edge(edge: dict, subject: str, obj: str, aux_graph_id: str) -> dic
     return inferred_edge
 
 
+def _fold_keys(columns: list) -> np.ndarray:
+    """One int64 per row of *columns* (integer arrays, read side by side as
+    rows), equal exactly where the rows are.
+
+    Sorting or grouping by it is a sort of integers, where
+    ``np.unique(axis=0)`` compares rows as bytes.  The columns are folded in
+    one at a time; the values so far are renumbered only when the next
+    column would otherwise carry the product past int64.
+
+    >>> _fold_keys([np.array([7, 7, 2]), np.array([1, 1, 5])]).tolist()
+    [43, 43, 17]
+    >>> big = np.array([2**40, 5, 2**40])
+    >>> keys = _fold_keys([big, big, big]).tolist()
+    >>> keys[0] == keys[2] != keys[1]
+    True
+    """
+    key = np.zeros(len(columns[0]), dtype=np.int64)
+    room = 1  # the key is within [0, room)
+    for column in columns:
+        column = column.astype(np.int64, copy=False)
+        low = int(column.min(initial=0))
+        span = int(column.max(initial=0)) - low + 1
+        if room * span >= 2**62:
+            distinct, key = np.unique(key, return_inverse=True)
+            key = key.reshape(-1)
+            room = max(len(distinct), 1)
+        key = key * span + (column - low)
+        room *= span
+    return key
+
+
 def _first_of_each_key(columns: list) -> np.ndarray:
     """Where each distinct row of *columns* (integer arrays, read side by
     side as rows) first appears, ascending.
@@ -1355,13 +1406,7 @@ def _first_of_each_key(columns: list) -> np.ndarray:
     ... ).tolist()
     [0, 2, 3]
     """
-    key = columns[0].astype(np.int64)
-    for column in columns[1:]:
-        _, key = np.unique(key, return_inverse=True)
-        column = column.astype(np.int64)
-        low = int(column.min(initial=0))
-        span = int(column.max(initial=0)) - low + 1
-        key = key.reshape(-1) * span + (column - low)
+    key = _fold_keys(columns)
     _, first_at = np.unique(key, return_index=True)
     first: np.ndarray = np.sort(first_at)
     return first
@@ -1397,8 +1442,8 @@ def _file_in_first_seen_order(
     keys, values, groups, positions = fast
     if not loop and not target:
         # Nothing of the loop's to interleave, and each key is listed once.
-        for i in _merge_order(groups, positions).tolist():
-            target[keys[i]] = values[i]
+        order = _merge_order(groups, positions).tolist()
+        target.update(zip([keys[i] for i in order], [values[i] for i in order]))
         return
     loop_keys = list(loop)
     all_keys = list(keys) + loop_keys
@@ -1546,6 +1591,103 @@ def _minimal_edge(
         if qualifiers:
             edge["qualifiers"] = qualifiers
     return edge
+
+
+def _full_edges(
+    graph,
+    fwd_eidx: np.ndarray,
+    predicates: list,
+    subj_ids: list,
+    obj_ids: list,
+    detail_map: dict,
+    urls_map: dict,
+) -> list:
+    """:func:`_full_edge` for many edges at once, reading their interned
+    properties in one go rather than edge by edge.
+
+    Args:
+        fwd_eidx: The edges' forward-CSR positions.
+        predicates, subj_ids, obj_ids: Each edge as stored, parallel to them.
+        detail_map, urls_map: The prefetched cold-path detail and
+            ``source_record_urls`` of those that have any, by position.
+    """
+    store = graph.edge_properties
+    # prune_edge has nothing to do for an edge with qualifiers while they
+    # are all it looks at.
+    prune_all = EMPTY_FORBIDDEN_EDGE_PROPERTIES != ("qualifiers",)
+    edges = []
+    for (
+        position,
+        predicate,
+        subj_id,
+        obj_id,
+        sources,
+        qualifiers,
+        (knowledge_level, agent_type),
+    ) in zip(
+        fwd_eidx.tolist(),
+        predicates,
+        subj_ids,
+        obj_ids,
+        store.pool_values("sources", fwd_eidx),
+        store.pool_values("qualifiers", fwd_eidx),
+        store.pool_values("kl_at", fwd_eidx),
+    ):
+        # Key order as get_edge_properties_by_index leaves it.
+        edge: dict = {
+            "sources": sources,
+            "qualifiers": qualifiers,
+            "knowledge_level": knowledge_level,
+            "agent_type": agent_type,
+            "predicate": predicate,
+        }
+        detail = detail_map.get(position)
+        if detail is not None:
+            if type(detail) is bytes:
+                edge["attributes"] = detail
+            else:
+                edge.update(detail)
+                edge["predicate"] = predicate
+                edge["knowledge_level"] = knowledge_level
+                edge["agent_type"] = agent_type
+        record_urls = urls_map.get(position)
+        if record_urls is not None:
+            edge["sources"] = with_source_record_urls(
+                edge["sources"], orjson.loads(record_urls)
+            )
+        edge["subject"] = subj_id
+        edge["object"] = obj_id
+        if prune_all or not qualifiers:
+            prune_edge(cast(InFlightEdge, edge))
+        edges.append(edge)
+    return edges
+
+
+def _minimal_edges(
+    graph, fwd_eidx: np.ndarray, predicates: list, subj_ids: list, obj_ids: list
+) -> list:
+    """:func:`_minimal_edge` for many stored edges (none synthetic) at once,
+    reading their interned properties in one go rather than edge by edge."""
+    store = graph.edge_properties
+    edges = []
+    for predicate, subj_id, obj_id, (knowledge_level, agent_type), qualifiers in zip(
+        predicates,
+        subj_ids,
+        obj_ids,
+        store.pool_values("kl_at", fwd_eidx),
+        store.pool_values("qualifiers", fwd_eidx),
+    ):
+        edge: InFlightEdge = {
+            "predicate": predicate,
+            "subject": subj_id,
+            "object": obj_id,
+            "knowledge_level": knowledge_level,
+            "agent_type": agent_type,
+        }
+        if qualifiers:
+            edge["qualifiers"] = qualifiers
+        edges.append(edge)
+    return edges
 
 
 def _edge_content_key(graph, fwd_eidx: int) -> tuple:
