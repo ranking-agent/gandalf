@@ -388,6 +388,11 @@ class Worker:
         describe = (
             f"{summary['nodes']} nodes / {summary['edges']} edges, "
             f"ids {', '.join(summary['ids']) or 'none'}"
+            + (
+                f" +{summary['id_count'] - len(summary['ids'])} more"
+                if summary.get("id_count", 0) > len(summary["ids"])
+                else ""
+            )
         )
         if delivery.poisoned:
             self.notify(

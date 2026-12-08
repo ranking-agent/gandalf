@@ -154,12 +154,15 @@
   const badge = (kind, text) => `<span class="badge ${esc(kind)}"><span class="dot"></span>${esc(text || kind)}</span>`;
   const outcomeIcon = {ok: "✓", timeout: "⏱", expired: "⏱", error: "✕", poisoned: "☠", refused: "⛔"};
   const outcome = (o) => badge(o, (outcomeIcon[o] || "") + " " + o);
+  // The first few of a list, and how many more the query has (a summary keeps three).
+  const firstFew = (items, total, fmt) => items.map(fmt || String).join(", ") + (total > items.length ? ` +${fmtN(total - items.length)} more` : "");
+  const unprefix = (s) => s.replace("biolink:", "");
   const querySummary = (q) => {
     if (!q) return "";
     const parts = [`${q.nodes}n/${q.edges}e`];
-    if (q.ids && q.ids.length) parts.push(q.ids.join(", ") + (q.id_count > q.ids.length ? ` +${fmtN(q.id_count - q.ids.length)} more` : ""));
-    if (q.categories && q.categories.length) parts.push(q.categories.map((c) => c.replace("biolink:", "")).join(", "));
-    if (q.predicates && q.predicates.length) parts.push(q.predicates.map((p) => p.replace("biolink:", "")).join(", "));
+    if (q.ids && q.ids.length) parts.push(firstFew(q.ids, q.id_count));
+    if (q.categories && q.categories.length) parts.push(firstFew(q.categories, q.category_count, unprefix));
+    if (q.predicates && q.predicates.length) parts.push(firstFew(q.predicates, q.predicate_count, unprefix));
     if (q.timeout != null) parts.push("t=" + q.timeout + "s");
     return parts.join(" · ");
   };

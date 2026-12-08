@@ -301,8 +301,8 @@ def _socket_timeout(client: redis.Redis | redis.asyncio.Redis) -> Optional[float
 def summarize_query(query: QueryDict) -> dict:
     """A few words about a query, for the status page and the job history.
 
-    Node and edge counts, the first pinned CURIEs (and how many there are in
-    all), the first categories and predicates, and the requested timeout:
+    Node and edge counts, the first pinned CURIEs, categories and predicates
+    (and how many of each there are in all), and the requested timeout:
     enough to recognise a query in a list, small enough to store with every
     job.  The whole query of a job still on a stream is
     :meth:`JobQueue.find_job`'s to give.
@@ -313,11 +313,12 @@ def summarize_query(query: QueryDict) -> dict:
         ...     "edges": {"e0": {"subject": "n0", "object": "n1", "predicates": ["biolink:affects"]}}}},
         ...     "parameters": {"timeout": 30}}) == {
         ...     'nodes': 2, 'edges': 1, 'ids': ['CHEBI:6801'], 'id_count': 1,
-        ...     'categories': ['biolink:Gene'], 'predicates': ['biolink:affects'],
+        ...     'categories': ['biolink:Gene'], 'category_count': 1,
+        ...     'predicates': ['biolink:affects'], 'predicate_count': 1,
         ...     'timeout': 30}
         True
         >>> summarize_query({"message": {}})
-        {'nodes': 0, 'edges': 0, 'ids': [], 'id_count': 0, 'categories': [], 'predicates': []}
+        {'nodes': 0, 'edges': 0, 'ids': [], 'id_count': 0, 'categories': [], 'category_count': 0, 'predicates': [], 'predicate_count': 0}
     """
     message = query.get("message") or {}
     query_graph: Mapping[str, Any] = message.get("query_graph") or {}
@@ -332,7 +333,9 @@ def summarize_query(query: QueryDict) -> dict:
         "ids": ids[:3],
         "id_count": len(ids),
         "categories": categories[:3],
+        "category_count": len(categories),
         "predicates": predicates[:3],
+        "predicate_count": len(predicates),
     }
     parameters = query.get("parameters") or {}
     if "timeout" in parameters:
