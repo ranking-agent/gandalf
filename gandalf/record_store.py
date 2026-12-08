@@ -68,7 +68,7 @@ def train_dictionary(samples: List[bytes]) -> bytes:
         return b""
     try:
         trained: bytes = zstandard.train_dictionary(
-            DICTIONARY_BYTES, samples
+            DICTIONARY_BYTES, list(samples)
         ).as_bytes()
     except zstandard.ZstdError:
         # Samples too alike (or too few) for the trainer to find anything.
@@ -174,7 +174,9 @@ class RecordStore:
                 stop = min(start + _BATCH, count)
                 records = [get_record(i) for i in range(start, stop)]
                 present = [i for i, record in enumerate(records) if record]
-                frames = _compress_all(compressor, [bytes(records[i]) for i in present])
+                frames = _compress_all(
+                    compressor, [bytes(records[i] or b"") for i in present]
+                )
                 for i, frame in zip(present, frames):
                     lengths[start + i + 1] = len(frame)
                 blob.write(b"".join(frames))

@@ -19,7 +19,7 @@ query decompresses only the edges it returns.
 
 import shutil
 from pathlib import Path
-from typing import Iterable, Iterator, Optional, Tuple, Union
+from typing import Iterable, Iterator, Optional, Tuple, Type, Union
 
 import orjson
 
@@ -192,10 +192,11 @@ class EdgeSourceUrlStore(EdgeAttributeStore):
 
 
 def open_if_present(
-    cls: type, directory: Union[str, Path], in_memory: bool = False
+    cls: Type[EdgeAttributeStore],
+    directory: Union[str, Path],
+    in_memory: bool = False,
 ) -> Optional[EdgeAttributeStore]:
     """The store of class *cls* in *directory*, or None if it has none."""
     if not cls.exists(directory):
         return None
-    store: EdgeAttributeStore = cls.load(directory, in_memory)
-    return store
+    return cls.load(directory, in_memory)
