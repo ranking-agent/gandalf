@@ -339,13 +339,19 @@ def _lookup_inner(
     # Binding counts that replace a qnode's own ids for the query planner:
     # set once an edge query has discovered the qnode's nodes.
     discovered_counts: dict[str, int] = {}
+    # What a traversal from each bound qnode would read, for the planner.
+    scan_costs: dict[str, int] = {
+        qnode_id: _scan_cost(graph, idxes) for qnode_id, idxes in bound_idxes.items()
+    }
 
     # Process edges one at a time
     while len(subqgraph["edges"].keys()) > 0:
         deadline.check("edge query")
 
         # Get next edge to query
-        next_edge_id, next_edge = get_next_qedge(subqgraph, discovered_counts)
+        next_edge_id, next_edge = get_next_qedge(
+            subqgraph, discovered_counts, scan_costs
+        )
 
         qedge_cm = prof.stage("qedge", qedge_id=next_edge_id)
         qedge_cm.__enter__()
@@ -458,25 +464,30 @@ def _lookup_inner(
             qedge_cm.__exit__(None, None, None)
             break
 
-        # Bind both ends to the nodes this edge discovered, for the edges
-        # still to be queried.  A match found through the inverse lookup is
-        # stored the other way round from the query, so each end is read in
-        # the query's direction.  The nodes are kept sorted: the next edge
-        # then reads the graph's arrays in index order, which is the order
-        # they are laid out in on disk.
-        for qnode_id, discovered in (
-            (next_edge["subject"], np.unique(edge_matches.query_subj)),
-            (next_edge["object"], np.unique(edge_matches.query_obj)),
-        ):
-            if len(discovered) > 0:
-                bound_idxes[qnode_id] = discovered
-                discovered_counts[qnode_id] = len(discovered)
-
         # Remove processed edge
         subqgraph["edges"].pop(next_edge_id)
 
         # Remove orphaned nodes
         remove_orphaned(subqgraph)
+
+        # Bind both ends to the nodes this edge discovered, for the edges
+        # still to be queried -- an end no remaining edge touches needs no
+        # binding.  A match found through the inverse lookup is stored the
+        # other way round from the query, so each end is read in the query's
+        # direction.  The nodes are kept sorted: the next edge then reads
+        # the graph's arrays in index order, which is the order they are
+        # laid out in on disk.
+        for qnode_id, side in (
+            (next_edge["subject"], "query_subj"),
+            (next_edge["object"], "query_obj"),
+        ):
+            if qnode_id in subqgraph["nodes"]:
+                discovered = _distinct_sorted(
+                    getattr(edge_matches, side), graph.num_nodes
+                )
+                bound_idxes[qnode_id] = discovered
+                discovered_counts[qnode_id] = len(discovered)
+                scan_costs[qnode_id] = _scan_cost(graph, discovered)
 
         logger.debug("  Remaining edges: %s", len(subqgraph["edges"]))
 
@@ -2032,6 +2043,41 @@ def _stand_in_id(fwd_eidx: int) -> str:
     by their endpoints and content, not by id.
     """
     return f"gandalf:edge:{fwd_eidx}"
+
+
+#: Distinct nodes are found with a lookup table over the graph's nodes
+#: rather than a sort once there is a match for every this many graph nodes.
+_TABLE_NODES_PER_MATCH = 128
+
+
+def _distinct_sorted(node_idxes: np.ndarray, num_nodes: int) -> np.ndarray:
+    """The distinct nodes of *node_idxes*, ascending.
+
+    What ``np.unique`` gives, but a traversal's matches are mostly marked
+    off in a table over the graph's nodes instead of sorted: a hub's
+    neighbourhood is millions of matches, in no order.
+
+    >>> _distinct_sorted(np.array([4, 1, 4, 2], dtype=np.int32), 6).tolist()
+    [1, 2, 4]
+    >>> _distinct_sorted(np.array([4, 1, 4, 2], dtype=np.int32), 10_000).tolist()
+    [1, 2, 4]
+    """
+    if len(node_idxes) * _TABLE_NODES_PER_MATCH < num_nodes:
+        distinct: np.ndarray = np.unique(node_idxes)
+        return distinct
+    seen = np.zeros(num_nodes, dtype=np.bool_)
+    seen[node_idxes] = True
+    return np.flatnonzero(seen)
+
+
+def _scan_cost(graph, node_idxes) -> int:
+    """How many edges a traversal from *node_idxes* reads: their summed
+    degree, incoming and outgoing, from the CSR offsets alone."""
+    nodes = np.asarray(node_idxes, dtype=np.int64)
+    fwd, rev = graph.fwd_offsets, graph.rev_offsets
+    return int(
+        (fwd[nodes + 1] - fwd[nodes]).sum() + (rev[nodes + 1] - rev[nodes]).sum()
+    )
 
 
 def _resolve_node_idxes(graph, node_ids) -> list[int]:
