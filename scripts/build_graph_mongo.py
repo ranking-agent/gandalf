@@ -23,7 +23,10 @@ from pathlib import Path
 
 from gandalf import build_graph_from_mongo
 from gandalf.logging_config import configure_logging
-from gandalf.node_annotations import DEFAULT_ANNOTATION_BATCH_SIZE
+from gandalf.node_annotations import (
+    DEFAULT_ANNOTATION_BATCH_SIZE,
+    DEFAULT_ANNOTATION_CONCURRENCY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,13 @@ Examples:
     )
 
     parser.add_argument(
+        "--annotate-concurrency",
+        type=int,
+        default=DEFAULT_ANNOTATION_CONCURRENCY,
+        help="Annotator requests in flight at once (default: %(default)s)",
+    )
+
+    parser.add_argument(
         "--verbose", "-v", action="store_true", help="Enable debug logging"
     )
 
@@ -106,6 +116,7 @@ Examples:
             edges_collection=args.edges_collection,
             annotate_nodes=args.annotate,
             annotation_batch_size=args.annotate_batch_size,
+            annotation_concurrency=args.annotate_concurrency,
         )
 
         # Save graph

@@ -16,6 +16,7 @@ from gandalf.logging_config import configure_logging
 from gandalf.node_annotations import (
     DEFAULT_ANNOTATION_ATTEMPTS,
     DEFAULT_ANNOTATION_BATCH_SIZE,
+    DEFAULT_ANNOTATION_CONCURRENCY,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,13 @@ Examples:
         type=int,
         default=DEFAULT_ANNOTATION_BATCH_SIZE,
         help="CURIEs per Annotator request (default: %(default)s)",
+    )
+
+    parser.add_argument(
+        "--annotate-concurrency",
+        type=int,
+        default=DEFAULT_ANNOTATION_CONCURRENCY,
+        help="Annotator requests in flight at once (default: %(default)s)",
     )
 
     parser.add_argument(
@@ -119,6 +127,7 @@ Examples:
             annotation_batch_size=args.annotate_batch_size,
             annotation_attempts=args.annotate_attempts,
             annotation_cache=args.annotation_cache,
+            annotation_concurrency=args.annotate_concurrency,
         )
 
         # Save graph

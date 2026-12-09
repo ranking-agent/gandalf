@@ -308,6 +308,7 @@ import logging  # noqa: E402
 from gandalf.node_annotations import (  # noqa: E402
     AnnotationCache,
     AnnotatorUnavailable,
+    _annotate_batches,
     _run_annotation,
     annotate_resilient,
     annotate_with_retry,
@@ -483,3 +484,74 @@ def test_biothings_client_misses_are_not_logged_while_annotating(caplog):
         _run_annotation(["A:1", "A:2"], 10, {}.update, annotate=noisy)
     assert "found no hit" not in caplog.text
     assert client_logger.level == before  # restored afterwards
+
+
+class _SlowService(_Service):
+    """A _Service whose calls take a moment, recording how many overlap."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.in_flight = 0
+        self.peak = 0
+
+    async def __call__(self, batch):
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            return await super().__call__(batch)
+        finally:
+            self.in_flight -= 1
+
+
+def test_batches_run_concurrently_and_all_arrive():
+    service = _SlowService()
+    curies = [f"A:{i}" for i in range(20)]
+    got: dict = {}
+    _run_annotation(curies, 2, got.update, concurrency=4, annotate=service)
+    assert got == {c: {"symbol": c} for c in curies}
+    assert service.peak == 4
+    assert sorted(c for call in service.calls for c in call) == sorted(curies)
+
+
+def test_concurrency_of_one_is_sequential():
+    service = _SlowService()
+    _run_annotation(
+        [f"A:{i}" for i in range(6)], 2, {}.update, concurrency=1, annotate=service
+    )
+    assert service.peak == 1
+
+
+def test_a_rejected_curie_in_one_batch_does_not_fail_the_others():
+    # Other workers' failures must not count against a batch being bisected.
+    service = _SlowService(poison={"A:1", "A:5", "A:9"})
+    curies = [f"A:{i}" for i in range(12)]
+    got: dict = {}
+    failed = asyncio.run(
+        _annotate_batches(
+            curies,
+            4,
+            got.update,
+            annotate=service,
+            attempts=1,
+            concurrency=3,
+            sleep=_no_sleep,
+        )
+    )
+    assert sorted(failed) == ["A:1", "A:5", "A:9"]
+    assert set(got) == set(curies) - {"A:1", "A:5", "A:9"}
+
+
+def test_a_down_service_stops_every_worker():
+    service = _SlowService(down=True)
+    with pytest.raises(AnnotatorUnavailable):
+        _run_annotation(
+            [f"A:{i}" for i in range(40)],
+            4,
+            {}.update,
+            attempts=1,
+            concurrency=4,
+            annotate=service,
+        )
+    # Workers stop once one of them gives up instead of trying every batch.
+    assert len({c for call in service.calls for c in call}) < 40

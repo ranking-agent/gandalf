@@ -46,6 +46,7 @@ from gandalf.attribute_store import (
 )
 from gandalf.node_annotations import (
     DEFAULT_ANNOTATION_ATTEMPTS,
+    DEFAULT_ANNOTATION_CONCURRENCY,
     DEFAULT_ANNOTATION_BATCH_SIZE,
     annotate_node_properties,
 )
@@ -65,6 +66,7 @@ def _build_graph_from_source(
     annotation_batch_size: int = DEFAULT_ANNOTATION_BATCH_SIZE,
     annotation_attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     annotation_cache: Optional[Union[str, Path]] = None,
+    annotation_concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
 ) -> CSRGraph:
     """Build a CSR graph from a :class:`GraphSource` using three-pass streaming.
 
@@ -83,6 +85,7 @@ def _build_graph_from_source(
             to isolate the CURIEs the service rejects.
         annotation_cache: A JSON-lines file of answers so far, read first and
             extended as the run goes (``gandalf.node_annotations.AnnotationCache``).
+        annotation_concurrency: Annotator requests in flight at once.
     """
     # =================================================================
     # Pass 1: Vocabulary collection
@@ -144,6 +147,7 @@ def _build_graph_from_source(
             batch_size=annotation_batch_size,
             attempts=annotation_attempts,
             cache_path=annotation_cache,
+            concurrency=annotation_concurrency,
         )
         logger.info("  Annotated %s nodes", f"{annotated:,}")
 
@@ -391,6 +395,7 @@ def build_graph_from_jsonl(
     annotation_batch_size: int = DEFAULT_ANNOTATION_BATCH_SIZE,
     annotation_attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     annotation_cache: Optional[Union[str, Path]] = None,
+    annotation_concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
 ) -> CSRGraph:
     """Build a CSR graph from KGX jsonl files.
 
@@ -406,6 +411,7 @@ def build_graph_from_jsonl(
         annotation_batch_size: CURIEs per Annotator request.
         annotation_attempts: Tries per Annotator request before it is split.
         annotation_cache: JSON-lines file of answers so far, read and extended.
+        annotation_concurrency: Annotator requests in flight at once.
     """
     source = KGXJsonlSource(edge_jsonl_path, node_jsonl_path)
     return _build_graph_from_source(
@@ -414,6 +420,7 @@ def build_graph_from_jsonl(
         annotation_batch_size=annotation_batch_size,
         annotation_attempts=annotation_attempts,
         annotation_cache=annotation_cache,
+        annotation_concurrency=annotation_concurrency,
     )
 
 
@@ -427,6 +434,7 @@ def build_graph_from_mongo(
     annotation_batch_size: int = DEFAULT_ANNOTATION_BATCH_SIZE,
     annotation_attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     annotation_cache: Optional[Union[str, Path]] = None,
+    annotation_concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
 ) -> CSRGraph:
     """Build a CSR graph from already-normalized documents in MongoDB.
 
@@ -442,6 +450,7 @@ def build_graph_from_mongo(
         annotate_nodes: Annotate nodes via ``biothings_annotator`` (see
             :func:`gandalf.node_annotations.annotate_node_properties`).
         annotation_batch_size: CURIEs per Annotator request.
+        annotation_concurrency: Annotator requests in flight at once.
     """
     from gandalf.sources.mongo import MongoSource
 
@@ -458,6 +467,7 @@ def build_graph_from_mongo(
             annotation_batch_size=annotation_batch_size,
             annotation_attempts=annotation_attempts,
             annotation_cache=annotation_cache,
+            annotation_concurrency=annotation_concurrency,
         )
     finally:
         source.close()

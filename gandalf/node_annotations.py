@@ -81,6 +81,11 @@ DEFAULT_ANNOTATION_BATCH_SIZE = 1000
 # How many times one batch is tried before it is split, and the first wait
 # between tries (doubling each time, up to _MAX_BACKOFF_SECONDS).
 DEFAULT_ANNOTATION_ATTEMPTS = 5
+
+# Batches in flight at once.  Each batch spends nearly all its time waiting on
+# several BioThings round trips in sequence, so a few at a time cut a
+# whole-graph run several-fold without leaning hard on the services.
+DEFAULT_ANNOTATION_CONCURRENCY = 4
 DEFAULT_ANNOTATION_BACKOFF_SECONDS = 2.0
 _MAX_BACKOFF_SECONDS = 60.0
 
@@ -407,17 +412,21 @@ async def _annotate_batches(
     attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     backoff_seconds: float = DEFAULT_ANNOTATION_BACKOFF_SECONDS,
     cache: Optional[AnnotationCache] = None,
+    concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
     sleep: Sleep = asyncio.sleep,
 ) -> List[str]:
     """Annotate *curies* batch by batch, handing each batch to *on_batch*.
 
-    One Annotator instance serves every batch so its backend-discovery cache is
-    reused.  Batches are handed off as they arrive rather than accumulated, so
-    a whole-graph run never holds more than one batch of annotations at a time.
+    *concurrency* workers pull batches off one shared list, each with its own
+    Annotator instance (the Annotator keeps per-call state on the instance),
+    reused across that worker's batches.  Batches are handed off as they
+    finish, in no particular order, rather than accumulated, so a whole-graph
+    run never holds more than *concurrency* batches of annotations at a time.
 
     Args:
         annotate: The call to make per batch; the real Annotator's
             ``annotate_curie_list`` when None.
+        concurrency: Batches in flight at once.
         cache: Answers already in hand are handed to *on_batch* first and
             not fetched; every new answer is recorded as it arrives.
 
@@ -426,8 +435,15 @@ async def _annotate_batches(
     """
     if annotate is None:
         annotator_cls, _ = _import_annotator()
-        annotator = annotator_cls()
-        annotate = annotator.annotate_curie_list
+
+        def new_annotate() -> Annotate:
+            return annotator_cls().annotate_curie_list
+
+    else:
+        shared = annotate
+
+        def new_annotate() -> Annotate:
+            return shared
 
     unannotated: List[str] = []
     if cache is not None:
@@ -448,26 +464,52 @@ async def _annotate_batches(
         curies = pending
 
     failed: List[str] = []
-    for start in range(0, len(curies), batch_size):
-        batch = curies[start : start + batch_size]
-        results = await annotate_resilient(
-            annotate,
-            batch,
-            attempts=attempts,
-            backoff_seconds=backoff_seconds,
-            failed=failed,
-            sleep=sleep,
-        )
-        answers = {curie: clean_annotation(result) for curie, result in results.items()}
-        unannotated.extend(c for c, a in answers.items() if a is None)
-        if cache is not None:
-            cache.record(answers)
-        on_batch({c: a for c, a in answers.items() if a is not None})
-        logger.debug(
-            "  annotated %s/%s CURIEs...",
-            f"{min(start + batch_size, len(curies)):,}",
-            f"{len(curies):,}",
-        )
+    starts = iter(range(0, len(curies), batch_size))
+    done = 0
+
+    async def worker() -> None:
+        nonlocal done
+        annotate_batch = new_annotate()
+        # One shared iterator: each worker takes the next batch when it is
+        # free, so a slow batch never holds the others up.
+        for start in starts:
+            batch = curies[start : start + batch_size]
+            # Its own list, so annotate_resilient's "did a whole half fail?"
+            # count is not thrown off by other workers' failures.
+            batch_failed: List[str] = []
+            results = await annotate_resilient(
+                annotate_batch,
+                batch,
+                attempts=attempts,
+                backoff_seconds=backoff_seconds,
+                failed=batch_failed,
+                sleep=sleep,
+            )
+            failed.extend(batch_failed)
+            answers = {
+                curie: clean_annotation(result) for curie, result in results.items()
+            }
+            unannotated.extend(c for c, a in answers.items() if a is None)
+            if cache is not None:
+                cache.record(answers)
+            on_batch({c: a for c, a in answers.items() if a is not None})
+            done += len(batch)
+            logger.debug("  annotated %s/%s CURIEs...", f"{done:,}", f"{len(curies):,}")
+
+    n_batches = -(-len(curies) // batch_size)
+    workers = [
+        asyncio.ensure_future(worker())
+        for _ in range(max(1, min(concurrency, n_batches)))
+    ]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        # One worker gave up (AnnotatorUnavailable, an interrupt): stop the
+        # rest rather than leave them fetching into a build that is over.
+        for w in workers:
+            w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
     if unannotated:
         logger.info(
             "  %s CURIEs have no annotation in the Annotator's sources "
@@ -492,6 +534,7 @@ def _run_annotation(
     *,
     attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     cache_path: Optional[Union[str, Path]] = None,
+    concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
     annotate: Optional[Annotate] = None,
 ) -> int:
     """Filter *node_ids*, annotate them, and stream each batch to *on_batch*.
@@ -516,6 +559,7 @@ def _run_annotation(
                 annotate=annotate,
                 attempts=attempts,
                 cache=cache,
+                concurrency=concurrency,
             )
         )
     return len(curies)
@@ -539,6 +583,7 @@ def fetch_annotations(
     *,
     attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     cache_path: Optional[Union[str, Path]] = None,
+    concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
 ) -> Dict[str, Any]:
     """Fetch annotations for every annotatable CURIE in *node_ids*.
 
@@ -549,6 +594,7 @@ def fetch_annotations(
         attempts: Tries per batch before it is split (see
             :func:`annotate_resilient`).
         cache_path: An :class:`AnnotationCache` file to read and extend.
+        concurrency: Annotator batches in flight at once.
 
     Returns:
         ``curie -> annotation`` for the nodes that had one.  CURIEs the
@@ -561,6 +607,7 @@ def fetch_annotations(
         annotations.update,
         attempts=attempts,
         cache_path=cache_path,
+        concurrency=concurrency,
     )
     logger.info(
         "  Retrieved annotations for %s/%s nodes",
@@ -577,6 +624,7 @@ def annotate_node_properties(
     *,
     attempts: int = DEFAULT_ANNOTATION_ATTEMPTS,
     cache_path: Optional[Union[str, Path]] = None,
+    concurrency: int = DEFAULT_ANNOTATION_CONCURRENCY,
 ) -> int:
     """Annotate every node in the graph vocabulary and store the results.
 
@@ -593,6 +641,7 @@ def annotate_node_properties(
         cache_path: An :class:`AnnotationCache` file to read and extend, so
             a rebuild (or a run the service interrupted) fetches only what
             it does not have.
+        concurrency: Annotator batches in flight at once.
 
     Returns:
         The number of nodes that received an annotation.
@@ -614,6 +663,7 @@ def annotate_node_properties(
         attach_batch,
         attempts=attempts,
         cache_path=cache_path,
+        concurrency=concurrency,
     )
     logger.info(
         "  Retrieved annotations for %s/%s nodes", f"{annotated:,}", f"{queried:,}"

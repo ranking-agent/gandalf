@@ -617,7 +617,9 @@ Run them explicitly with `python -m pytest -m integration`.
   each batch with backoff, bisects a batch that keeps failing to isolate the
   CURIEs the service rejects, aborts with `AnnotatorUnavailable` when the
   service fails everything, and keeps an `AnnotationCache` JSONL
-  (`--annotation-cache`) so a rerun fetches only what it lacks.  The policy
+  (`--annotation-cache`) so a rerun fetches only what it lacks.  Batches
+  run `--annotate-concurrency` (default 4) at a time, each worker with its own
+  `Annotator` instance.  The policy
   is tested against failing callables (the one place a stand-in is the only
   way to exercise failure paths); the live service stays under the
   `integration` marker

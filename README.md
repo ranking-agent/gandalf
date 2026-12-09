@@ -153,6 +153,11 @@ gandalf-build --edges data/edges.jsonl --nodes data/nodes.jsonl --output graph_m
     --annotate --annotation-cache data/annotations.jsonl
 ```
 
+Batches go to the Annotator several at a time (`--annotate-concurrency`,
+default 4): each one spends nearly all its time waiting on BioThings round
+trips, so this is what makes a whole-graph run take an hour rather than
+several.  Lower it if the services start answering 429 or 500 under the load.
+
 The cache is a JSON-lines file of every answer so far, including "nothing
 available"; CURIEs the service failed on are not recorded and are tried
 again next run.
