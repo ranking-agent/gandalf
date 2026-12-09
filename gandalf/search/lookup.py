@@ -62,6 +62,7 @@ def lookup(
     deadline=None,
     attributes_as_json: bool = False,
     results_as_json: bool = False,
+    kg_edges_as_json: bool = False,
     pairs: Optional[list] = None,
     exclude_results: bool = False,
     subclass_qnodes: Optional[list] = None,
@@ -107,6 +108,16 @@ def lookup(
             Read them through :func:`~gandalf.trapi.response_results`.  The
             serialized response is byte-identical either way.  If False
             (default), every result is a dict.
+        kg_edges_as_json: If True, and results are written as JSON
+            (*results_as_json*; in a full response *attributes_as_json*
+            too), the knowledge-graph edges are as well:
+            ``message["knowledge_graph"]["edges"]`` is then ``bytes``, the
+            whole JSON object, written from each edge's stored parts
+            without building a dict per edge.  Read or change the edges
+            through :func:`~gandalf.trapi.knowledge_graph_edges`, add to
+            them with :func:`~gandalf.trapi.add_knowledge_graph_edges`.
+            The serialized response is byte-identical either way.  A query
+            whose results are not written as JSON keeps a dict of edges.
         pairs: Optional ``[subject_id, object_id]`` pairs restricting a
             one-hop query whose ends are both pinned: an edge matches only
             between the two ids of a listed pair, rather than between any
@@ -202,6 +213,7 @@ def lookup(
                     deadline=deadline,
                     attributes_as_json=attributes_as_json,
                     results_as_json=results_as_json,
+                    kg_edges_as_json=kg_edges_as_json,
                     pairs=pairs,
                     exclude_results=exclude_results,
                     subclass_qnodes=subclass_qnodes,
@@ -252,6 +264,7 @@ def _lookup_inner(
     deadline=None,
     attributes_as_json: bool = False,
     results_as_json: bool = False,
+    kg_edges_as_json: bool = False,
     pairs: Optional[list] = None,
     exclude_results: bool = False,
     subclass_qnodes: Optional[list] = None,
@@ -557,6 +570,7 @@ def _lookup_inner(
                 deadline=deadline,
                 attributes_as_json=attributes_as_json,
                 results_as_json=results_as_json,
+                kg_edges_as_json=kg_edges_as_json,
             )
 
     if exclude_results:
@@ -735,6 +749,7 @@ def _single_path_json(
     subclass_col_ends: list,
     attached_cols: Optional[list],
     chain_depth: int = 1,
+    edges_as_json: bool = False,
     node_id_cache,
     node_cache,
     idx_to_predicate,
@@ -823,6 +838,7 @@ def _single_path_json(
             subclass_col_ends=subclass_col_ends,
             attached_cols=None,
             chain_depth=chain_depth,
+            edges_as_json=edges_as_json,
             node_id_cache=node_id_cache,
             node_cache=node_cache,
             idx_to_predicate=idx_to_predicate,
@@ -891,6 +907,9 @@ def _single_path_json(
     len_edges = np.zeros(0, dtype=np.int64)
     edge_ids: list = []
     edge_values: list = []
+    edge_keys_json: Optional[np.ndarray] = None
+    u_edges = np.zeros(0, dtype=np.int64)
+    first_pred_at = first_subj_at = first_obj_at = np.zeros(0, dtype=np.int64)
     aux_ids: list = []
     aux_values: list = []
     aux_groups = np.zeros(0, dtype=np.int64)
@@ -1075,50 +1094,27 @@ def _single_path_json(
             spans = store.get_json_batch(u_edges)
             enc_edges = np.empty(len(spans), dtype=object)
             enc_edges[:] = spans
-            edge_ids = store.decode(spans)
+            if not edges_as_json:
+                edge_ids = store.decode(spans)
             del spans
         at = filing[e_first]
-        first_preds = np.concatenate(app_pred)[at].tolist()
-        first_subj = np.concatenate(app_subj)[at].tolist()
-        first_obj = np.concatenate(app_obj)[at].tolist()
-        cache = minimal_edges if lightweight else edge_templates
-        if not cache:
-            # Nothing built yet to reuse: all the edges at once.
-            stored = (
-                [idx_to_predicate[p] for p in first_preds],
-                [node_id_cache[n] for n in first_subj],
-                [node_id_cache[n] for n in first_obj],
+        first_pred_at = np.concatenate(app_pred)[at]
+        first_subj_at = np.concatenate(app_subj)[at]
+        first_obj_at = np.concatenate(app_obj)[at]
+        if not edges_as_json:
+            edge_values = _kg_edge_dicts(
+                graph,
+                u_edges,
+                first_pred_at.tolist(),
+                first_subj_at.tolist(),
+                first_obj_at.tolist(),
+                idx_to_predicate=idx_to_predicate,
+                node_id_cache=node_id_cache,
+                edge_detail_map=edge_detail_map,
+                edge_urls_map=edge_urls_map,
+                cache=minimal_edges if lightweight else edge_templates,
+                lightweight=lightweight,
             )
-            if lightweight:
-                edge_values = _minimal_edges(graph, u_edges, *stored)
-            else:
-                edge_values = _full_edges(
-                    graph, u_edges, *stored, edge_detail_map, edge_urls_map
-                )
-            cache.update(zip(u_edges.tolist(), edge_values))
-            u_edge_list: list = []
-        else:
-            u_edge_list = u_edges.tolist()
-        for i, fwd_eidx in enumerate(u_edge_list):
-            edge = cache.get(fwd_eidx)
-            if edge is None:
-                predicate = idx_to_predicate[first_preds[i]]
-                subj_id = node_id_cache[first_subj[i]]
-                obj_id = node_id_cache[first_obj[i]]
-                if lightweight:
-                    edge = _minimal_edge(graph, fwd_eidx, predicate, subj_id, obj_id)
-                else:
-                    edge = _full_edge(
-                        graph,
-                        fwd_eidx,
-                        predicate,
-                        subj_id,
-                        obj_id,
-                        edge_detail_map.get(fwd_eidx, {}),
-                        edge_urls_map.get(fwd_eidx),
-                    )
-                cache[fwd_eidx] = edge
-            edge_values.append(edge)
         edge_groups = all_group[at]
         edge_positions = all_position[at]
         deadline.check("response building")
@@ -1157,9 +1153,27 @@ def _single_path_json(
             )
             composite_ids: list = []
             composite_json: list = []
-            for base, sc_edges, subj_idx, obj_idx in parts:
+            if edges_as_json:
+                # The ids of the edges that support an inferred one, read
+                # back from their JSON; and what an inferred edge restates
+                # of the edge it is inferred from.
+                id_text: dict = {}
+                bases = base_of[c_at]
+                base_qualifiers = graph.edge_properties.pool_values(
+                    "qualifiers", u_edges[bases]
+                )
+                base_predicates = first_pred_at[bases].tolist()
+            for at_c, (base, sc_edges, subj_idx, obj_idx) in enumerate(parts):
                 members = [base] + [e for e in sc_edges if e >= 0]
-                member_ids = [edge_ids[e] for e in members]
+                if edges_as_json:
+                    member_ids = []
+                    for e in members:
+                        text = id_text.get(e)
+                        if text is None:
+                            text = id_text[e] = orjson.loads(enc_edges[e])
+                        member_ids.append(text)
+                else:
+                    member_ids = [edge_ids[e] for e in members]
                 composite_id = "_".join(member_ids)
                 aux_graph_id = f"aux_{composite_id}"
                 composite_ids.append(composite_id)
@@ -1170,21 +1184,31 @@ def _single_path_json(
                 )
                 aux_ids.append(aux_graph_id)
                 aux_values.append({"edges": member_ids})
-                edge_values.append(
-                    _inferred_edge(
-                        edge_values[base],
-                        node_id_cache[subj_idx],
-                        node_id_cache[obj_idx],
-                        aux_graph_id,
-                    )
+                if edges_as_json:
+                    restated: dict = {
+                        "predicate": idx_to_predicate[base_predicates[at_c]]
+                    }
+                    if base_qualifiers[at_c]:
+                        restated["qualifiers"] = base_qualifiers[at_c]
+                else:
+                    restated = edge_values[base]
+                inferred = _inferred_edge(
+                    restated,
+                    node_id_cache[subj_idx],
+                    node_id_cache[obj_idx],
+                    aux_graph_id,
                 )
-            distinct = set(composite_ids)
-            if len(distinct) != len(composite_ids) or not distinct.isdisjoint(edge_ids):
+                edge_values.append(_to_json(inferred) if edges_as_json else inferred)
+            distinct = set(composite_json)
+            if len(distinct) != len(composite_json) or not distinct.isdisjoint(
+                enc_edges.tolist()
+            ):
                 # Two inferred edges, or one and a real edge, whose IDs
                 # spell the same: which the entry holds depends on the order
                 # results are built in, so the loop builds these results.
                 return without_inferred()
-            edge_ids = edge_ids + composite_ids
+            if not edges_as_json:
+                edge_ids = edge_ids + composite_ids
             aux_groups = ent_g[c_at]
             aux_positions = ent_position[c_at]
             edge_groups = np.concatenate([edge_groups, aux_groups])
@@ -1193,6 +1217,7 @@ def _single_path_json(
             )
             enc_composite = np.empty(len(composite_json), dtype=object)
             enc_composite[:] = composite_json
+            edge_keys_json = np.concatenate([enc_edges, enc_composite])
             c_inv = c_inv.reshape(-1)
             ent_bytes[composite_at] = enc_composite[c_inv]
             ent_lengths[composite_at] = np.fromiter(
@@ -1267,6 +1292,36 @@ def _single_path_json(
 
     enc_nodes, len_nodes = encoded(node_ids)
 
+    edges_json = None
+    if edges_as_json:
+        # Each real edge's Edge as JSON pieces, then each inferred edge's
+        # (already whole), under their ids as JSON.
+        real = _kg_edge_json(
+            graph,
+            u_edges,
+            first_pred_at,
+            np.searchsorted(u_nodes, first_subj_at),
+            np.searchsorted(u_nodes, first_obj_at),
+            idx_to_predicate=idx_to_predicate,
+            node_json=enc_nodes,
+            edge_detail_map=edge_detail_map,
+            edge_urls_map=edge_urls_map,
+            lightweight=lightweight,
+        )
+        edge_pieces = np.full(
+            (len(u_edges) + len(edge_values), _EDGE_PIECES), b"", dtype=object
+        )
+        edge_pieces[: len(u_edges)] = real
+        edge_pieces[len(u_edges) :, 0] = [b":" + value + b"," for value in edge_values]
+        edges_json = (
+            edge_keys_json if edge_keys_json is not None else enc_edges,
+            edge_pieces,
+            edge_groups,
+            edge_positions,
+        )
+        del real
+        deadline.check("response building")
+
     # The template's literal pieces, around k node IDs then m edge bindings'
     # IDs; a NUL never appears in orjson output, so it marks the gaps.  Each
     # result ends with a comma, dropped from the last one of each entry.
@@ -1336,6 +1391,9 @@ def _single_path_json(
             node_positions,
         ),
         "edges": (edge_ids, edge_values, edge_groups, edge_positions),
+        # With edges_as_json, in place of "edges": ids as JSON, Edges as
+        # rows of JSON pieces (see _kg_edges_blob).
+        "edges_json": edges_json,
         "aux": (aux_ids, aux_values, aux_groups, aux_positions),
     }
 
@@ -1682,6 +1740,300 @@ def _full_edges(
     return edges
 
 
+def _kg_edge_dicts(
+    graph,
+    fwd_eidx: np.ndarray,
+    preds: list,
+    subj_idxes: list,
+    obj_idxes: list,
+    *,
+    idx_to_predicate,
+    node_id_cache,
+    edge_detail_map: dict,
+    edge_urls_map: dict,
+    cache: dict,
+    lightweight: bool,
+) -> list:
+    """The knowledge-graph Edge dict of each edge, as stored (*preds* the
+    query's predicate indices, *subj_idxes* and *obj_idxes* node indices).
+
+    *cache* is the response's edge dicts by position (``minimal_edges`` or
+    ``edge_templates``): edges already in it are reused, the others added.
+    """
+    if not cache:
+        # Nothing built yet to reuse: all the edges at once.
+        stored = (
+            [idx_to_predicate[p] for p in preds],
+            [node_id_cache[n] for n in subj_idxes],
+            [node_id_cache[n] for n in obj_idxes],
+        )
+        if lightweight:
+            edge_values = _minimal_edges(graph, fwd_eidx, *stored)
+        else:
+            edge_values = _full_edges(
+                graph, fwd_eidx, *stored, edge_detail_map, edge_urls_map
+            )
+        cache.update(zip(fwd_eidx.tolist(), edge_values))
+        return edge_values
+    edge_values = []
+    for i, position in enumerate(fwd_eidx.tolist()):
+        edge = cache.get(position)
+        if edge is None:
+            predicate = idx_to_predicate[preds[i]]
+            subj_id = node_id_cache[subj_idxes[i]]
+            obj_id = node_id_cache[obj_idxes[i]]
+            if lightweight:
+                edge = _minimal_edge(graph, position, predicate, subj_id, obj_id)
+            else:
+                edge = _full_edge(
+                    graph,
+                    position,
+                    predicate,
+                    subj_id,
+                    obj_id,
+                    edge_detail_map.get(position, {}),
+                    edge_urls_map.get(position),
+                )
+            cache[position] = edge
+        edge_values.append(edge)
+    return edge_values
+
+
+def _strip_markers(marked_edges: list) -> None:
+    """Take the loop's internal markers off its Edge dicts, and forget them."""
+    for edge in marked_edges:
+        edge.pop("_edge_id", None)
+        edge.pop("_query_subject", None)
+        edge.pop("_query_object", None)
+        edge.pop("_matched_inverse", None)
+    marked_edges.clear()
+
+
+def _json_default(obj: Any) -> Any:
+    """``orjson.dumps`` fallback for what an Edge dict may carry: its
+    attributes as stored JSON, and sets."""
+    if type(obj) is bytes:
+        return orjson.Fragment(obj)
+    if isinstance(obj, (set, frozenset)):
+        return list(obj)
+    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+
+
+def _to_json(value: Any) -> bytes:
+    """*value* as the server serializes it within a response."""
+    encoded: bytes = orjson.dumps(
+        value, default=_json_default, option=orjson.OPT_SERIALIZE_NUMPY
+    )
+    return encoded
+
+
+#: The JSON pieces to an edge in ``_kg_edge_json``'s rows.
+_EDGE_PIECES = 5
+
+
+def _kg_edge_json(
+    graph,
+    fwd_eidx: np.ndarray,
+    predicates: np.ndarray,
+    subj_at: np.ndarray,
+    obj_at: np.ndarray,
+    *,
+    idx_to_predicate,
+    node_json: np.ndarray,
+    edge_detail_map: dict,
+    edge_urls_map: dict,
+    lightweight: bool,
+) -> np.ndarray:
+    """Each edge's knowledge-graph Edge as JSON, in pieces.
+
+    What :func:`_full_edges` (:func:`_minimal_edges` if *lightweight*) would
+    build and orjson make of it, without building it.  An edge's sources,
+    qualifiers and knowledge_level/agent_type are interned and predicates
+    are few, so the JSON of all of those together is put together once per
+    distinct combination and shared by every edge that has it; each end is
+    encoded once per node; the attributes are the stored JSON as it is.
+
+    Args:
+        fwd_eidx: The edges' forward-CSR positions (none synthetic).
+        predicates: Each edge's predicate, as an index into
+            *idx_to_predicate*.
+        subj_at, obj_at: Each edge's stored subject and object, as indices
+            into *node_json*.
+        node_json: Node IDs as JSON (an object array of ``bytes``).
+        edge_detail_map: The attributes JSON (``bytes``) of the edges that
+            have any, by position.
+        edge_urls_map: ``source_record_urls`` as stored, likewise.
+
+    Returns:
+        An object array of ``bytes``, ``_EDGE_PIECES`` to a row: the row's
+        pieces joined are ``:`` then the edge's JSON then ``,`` -- what
+        follows the edge's id in the knowledge graph's edges.
+    """
+    store = graph.edge_properties
+    n = len(fwd_eidx)
+    pieces = np.empty((n, _EDGE_PIECES), dtype=object)
+    if n == 0:
+        return pieces
+
+    def shared(parts: list, selectors: list) -> np.ndarray:
+        """Per edge, the concatenation of one of each of *parts* (lists of
+        ``bytes``), the one its *selectors* entry picks: joined once per
+        distinct combination."""
+        if len(parts) == 1:
+            one = np.empty(len(parts[0]), dtype=object)
+            one[:] = parts[0]
+            single: np.ndarray = one[selectors[0]]
+            return single
+        keys = _fold_keys(selectors)
+        if int(keys.max()) < 4 * n + 1024:
+            # Few possible combinations: a table over them finds the ones
+            # there are, and an edge that has each.
+            sample = np.full(int(keys.max()) + 1, -1, dtype=np.int64)
+            sample[keys] = np.arange(n)
+            present = sample >= 0
+            sample = sample[present]
+            inverse = (np.cumsum(present) - 1)[keys]
+        else:
+            _, sample, inverse = np.unique(keys, return_index=True, return_inverse=True)
+            inverse = inverse.reshape(-1)
+        picked = [selector[sample].tolist() for selector in selectors]
+        joined = np.empty(len(sample), dtype=object)
+        joined[:] = [
+            b"".join([part[i] for part, i in zip(parts, combination)])
+            for combination in zip(*picked)
+        ]
+        column: np.ndarray = joined[inverse]
+        return column
+
+    quals, qual_of = store.pool_distinct("qualifiers", fwd_eidx)
+    # An edge without qualifiers has no such property (see prune_edge).
+    quals_json = [b',"qualifiers":' + _to_json(q) if q else b"" for q in quals]
+    levels, level_of = store.pool_distinct("kl_at", fwd_eidx)
+    levels_json = [
+        b',"knowledge_level":' + _to_json(kl) + b',"agent_type":' + _to_json(at)
+        for kl, at in levels
+    ]
+    predicates = np.asarray(predicates, dtype=np.int64)
+    predicates_json = [orjson.dumps(predicate) for predicate in idx_to_predicate]
+    subject_json = np.empty(len(node_json), dtype=object)
+    subject_json[:] = [b',"subject":' + node for node in node_json.tolist()]
+    object_json = np.empty(len(node_json), dtype=object)
+    if lightweight:
+        # As _minimal_edge orders them.
+        object_json[:] = [b',"object":' + node for node in node_json.tolist()]
+        pieces[:, 0] = shared(
+            [[b':{"predicate":' + p for p in predicates_json]], [predicates]
+        )
+        pieces[:, 1] = subject_json[subj_at]
+        pieces[:, 2] = object_json[obj_at]
+        pieces[:, 3] = shared(
+            [levels_json, [q + b"}," for q in quals_json]], [level_of, qual_of]
+        )
+        pieces[:, 4] = b""
+        return pieces
+
+    # As get_edge_properties_by_index and _full_edge order them.
+    object_json[:] = [b',"object":' + node + b"}," for node in node_json.tolist()]
+    has_attributes = np.zeros(n, dtype=np.int64)
+    attributes = np.full(n, b"", dtype=object)
+    positions = fwd_eidx.tolist()
+    if edge_detail_map:
+        get = edge_detail_map.get
+        found = [get(position) for position in positions]
+        has_attributes = np.fromiter(
+            (detail is not None for detail in found), dtype=np.int64, count=n
+        )
+        attributes[:] = found
+        attributes[has_attributes == 0] = b""
+    sources, source_of = store.pool_distinct("sources", fwd_eidx)
+    sources_json = [b':{"sources":' + _to_json(value) for value in sources]
+    # An edge with record URLs has sources of its own: its place among the
+    # shared ones is taken by an empty piece, and its sources put in after.
+    with_urls = [i for i, position in enumerate(positions) if position in edge_urls_map]
+    if with_urls:
+        sources_json.append(b"")
+        source_of = source_of.copy()
+        source_of[with_urls] = len(sources_json) - 1
+    pieces[:, 0] = shared([sources_json], [source_of])
+    if with_urls:
+        listed = store.pool_values("sources", fwd_eidx[with_urls])
+        for i, interned in zip(with_urls, listed):
+            own = with_source_record_urls(
+                interned, orjson.loads(edge_urls_map[positions[i]])
+            )
+            pieces[i, 0] = b':{"sources":' + _to_json(own)
+    pieces[:, 1] = shared(
+        [
+            quals_json,
+            levels_json,
+            [b',"predicate":' + p for p in predicates_json],
+            [b"", b',"attributes":'],
+        ],
+        [qual_of, level_of, predicates, has_attributes],
+    )
+    pieces[:, 2] = attributes
+    pieces[:, 3] = subject_json[subj_at]
+    pieces[:, 4] = object_json[obj_at]
+    return pieces
+
+
+def _kg_edges_blob(fast: tuple, loop: dict, loop_groups: np.ndarray, deadline) -> bytes:
+    """The knowledge graph's edges as one JSON object, in the order the
+    result loop alone would have filed them.
+
+    The JSON counterpart of :func:`_file_in_first_seen_order`: *fast* holds
+    the edges of the results written as JSON -- their ids as JSON, their
+    Edges as rows of JSON pieces (see :func:`_kg_edge_json`), and each one's
+    group and position within its result -- *loop* the Edge dicts the loop
+    filed, in its own order, *loop_groups* the group each of those was
+    first filed in.  Each id goes in once, at its first appearance.
+    """
+    keys, pieces, groups, positions = fast
+    if loop:
+        loop_pieces = np.full((len(loop), pieces.shape[1]), b"", dtype=object)
+        loop_pieces[:, 0] = [b":" + _to_json(edge) + b"," for edge in loop.values()]
+        loop_keys = np.empty(len(loop), dtype=object)
+        loop_keys[:] = [orjson.dumps(key) for key in loop]
+        keys = np.concatenate([keys, loop_keys])
+        pieces = np.concatenate([pieces, loop_pieces])
+        first_seen = np.lexsort(
+            (
+                np.concatenate([positions, np.arange(len(loop))]),
+                np.concatenate([groups, loop_groups]),
+            )
+        )
+        seen: set = set()
+        kept = []
+        for i, key in zip(first_seen.tolist(), keys[first_seen].tolist()):
+            if key not in seen:
+                seen.add(key)
+                kept.append(i)
+        order = np.array(kept, dtype=np.int64)
+    else:
+        order = _merge_order(groups, positions)
+    if len(order) == 0:
+        return b"{}"
+    # Each row is an id, then ":", its Edge and "," in the row's pieces.
+    # All of it is joined at once: the list of pieces is a small fraction
+    # of the JSON's size, where joining by parts would copy the JSON twice.
+    flat = [b"{"]
+    width = pieces.shape[1]
+    for start in range(0, len(order), _JSON_CHUNK):
+        rows = order[start : start + _JSON_CHUNK]
+        block = np.empty((len(rows), width + 1), dtype=object)
+        block[:, 0] = keys[rows]
+        block[:, 1:] = pieces[rows]
+        flat += block.reshape(-1).tolist()
+        del block
+        deadline.check("response building")
+    # The last edge's comma closes the object instead.
+    last = len(flat) - 1
+    while not flat[last]:
+        last -= 1
+    flat[last] = flat[last][:-1] + b"}"
+    return b"".join(flat)
+
+
 def _minimal_edges(
     graph, fwd_eidx: np.ndarray, predicates: list, subj_ids: list, obj_ids: list
 ) -> list:
@@ -1840,6 +2192,7 @@ def _build_response(
     deadline=None,
     attributes_as_json: bool = False,
     results_as_json: bool = False,
+    kg_edges_as_json: bool = False,
 ):
     """Build the TRAPI response from path data.
 
@@ -1848,6 +2201,8 @@ def _build_response(
             ``bytes`` (see ``lookup``).
         results_as_json: Write results as JSON ``bytes`` where
             ``_single_path_json`` can (see ``lookup``).
+        kg_edges_as_json: Write the knowledge-graph edges as JSON ``bytes``
+            where it does (see ``lookup``).
 
     Returns:
         The number of results built (``bytes`` entries hold several).
@@ -2189,6 +2544,7 @@ def _build_response(
             plain_edge_cols=plain_edge_cols,
             subclass_col_ends=subclass_col_ends,
             attached_cols=attached_cols,
+            edges_as_json=kg_edges_as_json and (lightweight or attributes_as_json),
             chain_depth=max(
                 (
                     qedge.get("_subclass_depth", 1)
@@ -2655,6 +3011,14 @@ def _build_response(
             (final_aux, fast_json["aux"], aux_graphs, 2),
         ):
             loop_groups = np.repeat(dict_groups, np.diff(filed[:, column]))
+            if column == 1 and fast_json["edges_json"] is not None:
+                # The edges as JSON, the loop's included: their markers
+                # come off first (see below).
+                _strip_markers(marked_edges)
+                response["message"]["knowledge_graph"]["edges"] = _kg_edges_blob(
+                    fast_json["edges_json"], loop, loop_groups, deadline
+                )
+                continue
             _file_in_first_seen_order(target, fast, loop, loop_groups)
 
     # Free path arrays now that results are built
@@ -2663,11 +3027,7 @@ def _build_response(
     # Strip internal markers from KG edges so they don't leak into the TRAPI
     # response.  Only the general loop's edges carry them, so only those are
     # visited, not every edge in the knowledge graph.
-    for edge in marked_edges:
-        edge.pop("_edge_id", None)
-        edge.pop("_query_subject", None)
-        edge.pop("_query_object", None)
-        edge.pop("_matched_inverse", None)
+    _strip_markers(marked_edges)
 
     t_built = time.perf_counter()
     logger.debug(

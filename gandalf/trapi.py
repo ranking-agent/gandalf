@@ -409,10 +409,83 @@ def response_results(response: Any) -> list:
     return cast(list, results)
 
 
+def knowledge_graph_edges(response: Any) -> dict:
+    """A response's knowledge-graph edges as a dict of Edge dicts, decoding
+    them in place if they are still written as JSON, so the caller may read
+    and change them.
+
+    A response built for the server (``lookup(kg_edges_as_json=True)``) can
+    carry ``message["knowledge_graph"]["edges"]`` as ``bytes`` -- the JSON
+    object itself, written without ever building a dict per edge -- which
+    the server hands to orjson as one :class:`orjson.Fragment`
+    (:func:`to_fragments`).  Code that reads or changes edges before that
+    calls this; code that only adds edges calls
+    :func:`add_knowledge_graph_edges`, which decodes nothing.
+
+    >>> response = {"message": {"knowledge_graph": {
+    ...     "edges": b'{"e1":{"predicate":"biolink:treats"}}'}}}
+    >>> knowledge_graph_edges(response)
+    {'e1': {'predicate': 'biolink:treats'}}
+    >>> response["message"]["knowledge_graph"]["edges"] is knowledge_graph_edges(response)
+    True
+    >>> knowledge_graph_edges({"message": {}})
+    {}
+    """
+    message = response.get("message") or {}
+    knowledge_graph = message.get("knowledge_graph")
+    if knowledge_graph is None:
+        return {}
+    edges = knowledge_graph.get("edges")
+    if type(edges) is bytes:
+        edges = knowledge_graph["edges"] = orjson.loads(edges)
+    elif edges is None:
+        edges = knowledge_graph["edges"] = {}
+    return cast(dict, edges)
+
+
+def add_knowledge_graph_edges(response: Any, edges: dict) -> None:
+    """Add *edges* (id -> Edge dict) to a response's knowledge graph, after
+    the edges already there.
+
+    Where the knowledge-graph edges are still written as JSON (see
+    :func:`knowledge_graph_edges`) the new ones are written after them
+    without decoding any, so the ids must be new to the knowledge graph.
+    The message must have a knowledge graph.
+
+    >>> response = {"message": {"knowledge_graph": {
+    ...     "edges": b'{"e1":{"predicate":"biolink:treats"}}'}}}
+    >>> add_knowledge_graph_edges(response, {"e2": {"predicate": "biolink:affects"}})
+    >>> response["message"]["knowledge_graph"]["edges"]
+    b'{"e1":{"predicate":"biolink:treats"},"e2":{"predicate":"biolink:affects"}}'
+    >>> response = {"message": {"knowledge_graph": {"edges": b"{}"}}}
+    >>> add_knowledge_graph_edges(response, {"e2": {}})
+    >>> response["message"]["knowledge_graph"]["edges"]
+    b'{"e2":{}}'
+    >>> response = {"message": {"knowledge_graph": {}}}
+    >>> add_knowledge_graph_edges(response, {"e2": {}})
+    >>> response["message"]["knowledge_graph"]["edges"]
+    {'e2': {}}
+    """
+    if not edges:
+        return
+    knowledge_graph = response["message"]["knowledge_graph"]
+    current = knowledge_graph.get("edges")
+    if type(current) is bytes:
+        added = orjson.dumps(edges, option=orjson.OPT_SERIALIZE_NUMPY)
+        if len(current) > 2:
+            added = current[:-1] + b"," + added[1:]
+        knowledge_graph["edges"] = added
+    elif current is None:
+        knowledge_graph["edges"] = dict(edges)
+    else:
+        current.update(edges)
+
+
 def to_fragments(response: Any) -> None:
     """Hand everything still stored as JSON in a response to orjson as
     :class:`orjson.Fragment`, in place: results written as JSON (see
-    :func:`response_results`) and edge and node attributes (see
+    :func:`response_results`), knowledge-graph edges written as JSON (see
+    :func:`knowledge_graph_edges`) and edge and node attributes (see
     :func:`edge_attributes`, :func:`node_attributes`).
 
     The last step before serializing: orjson copies a Fragment's bytes into
@@ -428,7 +501,12 @@ def to_fragments(response: Any) -> None:
         if type(entry) is bytes:
             results[i] = fragment(entry)
     knowledge_graph = message.get("knowledge_graph") or {}
-    for elements in (knowledge_graph.get("edges"), knowledge_graph.get("nodes")):
+    edges = knowledge_graph.get("edges")
+    if type(edges) is bytes:
+        # Written as JSON whole (see knowledge_graph_edges).
+        knowledge_graph["edges"] = fragment(edges)
+        edges = None
+    for elements in (edges, knowledge_graph.get("nodes")):
         for element in (elements or {}).values():
             attributes = element.get("attributes")
             if type(attributes) is bytes:

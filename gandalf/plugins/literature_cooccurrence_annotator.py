@@ -43,7 +43,7 @@ import uuid
 import httpx
 
 from gandalf.config import settings
-from gandalf.trapi import node_attributes
+from gandalf.trapi import add_knowledge_graph_edges, node_attributes
 from gandalf.search.response_annotators import register_response_annotator
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,6 @@ def _factory(cfg):
         nodes = kg.get("nodes")
         if not nodes:
             return
-        edges = kg.setdefault("edges", {})
 
         curies = sorted(nodes.keys())
         try:
@@ -110,7 +109,11 @@ def _factory(cfg):
         _attach_node_counts(nodes, node_counts, infores_id)
 
         if include_pair_edges:
-            _insert_pair_edges(edges, pair_counts, min_cooccurrence, infores_id)
+            # Added without reading the edges already there, which may
+            # still be written as JSON.
+            pair_edges: dict = {}
+            _insert_pair_edges(pair_edges, pair_counts, min_cooccurrence, infores_id)
+            add_knowledge_graph_edges(response, pair_edges)
 
     return _annotator
 

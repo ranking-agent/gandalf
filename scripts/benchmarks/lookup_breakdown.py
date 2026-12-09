@@ -1097,9 +1097,16 @@ def breakdown(
         )
         # Every binding a written result holds binds one ID.
         written_bindings = _count_written(results, b'"ids":[')
+        # The edges may be written as JSON (bytes): counted from a decoded
+        # copy, sized as the bytes they are.
+        written_edges = kg["edges"] if type(kg["edges"]) is bytes else None
+        kg_edges = orjson.loads(written_edges) if written_edges else kg["edges"]
+        num_kg_edges = len(kg_edges)
+        if written_edges is not None:
+            kg_edges = {}
         rec["kg"] = {
             "nodes": len(kg["nodes"]),
-            "edges": len(kg["edges"]),
+            "edges": num_kg_edges,
             "aux_graphs": len(aux),
         }
         rec["bindings_per_result"] = (
@@ -1128,19 +1135,28 @@ def breakdown(
         memory["edge_detail_prefetch"] = _deep_size(list(detail.values()), sample, rng)
         memory["edge_detail_prefetch"]["bytes"] += sys.getsizeof(detail)
         memory["id_strings"] = {
-            "count": len(kg["nodes"]) + len(kg["edges"]),
+            "count": len(kg["nodes"]) + len(kg_edges),
             "bytes": sum(map(sys.getsizeof, kg["nodes"]))
-            + sum(map(sys.getsizeof, kg["edges"])),
+            + sum(map(sys.getsizeof, kg_edges)),
         }
         node_ids = {id(key) for key in kg["nodes"]}
         memory["results"] = _deep_size(results, sample, rng, skip_strings=True)
         memory["results"]["bytes"] += sys.getsizeof(results)
         memory["kg_nodes"] = _deep_size(list(kg["nodes"].values()), sample, rng)
         memory["kg_nodes"]["bytes"] += sys.getsizeof(kg["nodes"])
-        memory["kg_edges"] = _deep_size(
-            list(kg["edges"].values()), sample, rng, exclude=node_ids
-        )
-        memory["kg_edges"]["bytes"] += sys.getsizeof(kg["edges"])
+        if written_edges is not None:
+            size = sys.getsizeof(written_edges)
+            memory["kg_edges"] = {
+                "bytes": size,
+                "per_item": size / max(num_kg_edges, 1),
+                "objects_per_item": 0,
+                "sampled": 0,
+            }
+        else:
+            memory["kg_edges"] = _deep_size(
+                list(kg_edges.values()), sample, rng, exclude=node_ids
+            )
+            memory["kg_edges"]["bytes"] += sys.getsizeof(kg_edges)
         memory["aux_graphs"] = _deep_size(list(aux.values()), sample, rng)
         memory["bindings"] = _binding_stats(results)
         del node_ids, detail

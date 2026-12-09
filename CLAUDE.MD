@@ -374,6 +374,30 @@ edge has no ID.  The rules:
   `_single_path_json` too; `tests/test_results_as_json.py` compares the two
   byte for byte across the query shapes.
 
+**Knowledge-graph edges are written straight to JSON too.**  With
+`lookup(..., kg_edges_as_json=True)` -- the server passes it unless the
+request runs annotators -- the results `_single_path_json` writes bring
+their KG edges as JSON as well: `message["knowledge_graph"]["edges"]` is
+then one `bytes`, the whole object.  `_kg_edge_json` puts each Edge together
+from a few pieces without building a dict: its interned sources, and its
+qualifiers, knowledge_level/agent_type and predicate, encoded once per
+distinct combination; its attributes as stored; each end encoded once per
+node.  `_kg_edges_blob` joins them in filing order, with whatever edges the
+per-group loop built as dicts.  The rules:
+- **Read or change the edges through
+  `gandalf.trapi.knowledge_graph_edges(response)`**, which decodes them in
+  place (all of them: slow on a large response); add edges with
+  `add_knowledge_graph_edges(response, edges)`, which decodes nothing.
+  Annotators are spared this: `run_query` keeps the edges a dict when any
+  will run.
+- **Output stays byte-identical to the dict path.**  A change to the Edge
+  that `_full_edge` / `_minimal_edge` / `_inferred_edge` build, or to its
+  key order, must change `_kg_edge_json` too; `tests/test_results_as_json.py`
+  compares the two byte for byte across the query shapes, and
+  `tests/test_kg_edges_as_json.py` covers the rest.
+- It needs the attributes as stored JSON, so in a full response it applies
+  only with `attributes_as_json`.
+
 **Cold records are compressed one by one** (`gandalf/record_store.py`): edge
 attributes, per-edge source URLs and node properties are each a `RecordStore`
 -- `<stem>.bin` (one zstd frame per record, in index order),

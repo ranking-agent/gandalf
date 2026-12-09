@@ -311,6 +311,25 @@ class EdgePropertyStore:
         indices, pool = self._pool_of(field)
         return [pool[code] for code in indices[edge_idxes].tolist()]
 
+    def pool_distinct(self, field: str, edge_idxes: np.ndarray) -> tuple:
+        """The distinct interned *field* values among the edges, and which
+        of them each edge has.
+
+        Returns:
+            ``(values, inverse)``: the pool's own objects (do not change
+            them), and an array parallel to *edge_idxes* indexing them --
+            so anything derived from a value is worked out once per value,
+            a few thousand at most, however many edges share it.
+        """
+        indices, pool = self._pool_of(field)
+        # The pool is small, so a table over it finds the distinct values
+        # where np.unique would sort an entry per edge.
+        of_edge = np.asarray(indices[edge_idxes], dtype=np.int64)
+        present = np.zeros(len(pool), dtype=np.bool_)
+        present[of_edge] = True
+        inverse = (np.cumsum(present) - 1)[of_edge]
+        return [pool[code] for code in np.flatnonzero(present).tolist()], inverse
+
     def _pool_of(self, field: str) -> tuple:
         """The (index array, pool) holding *field*."""
         if field == "qualifiers":

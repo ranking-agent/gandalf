@@ -72,7 +72,11 @@ _REPO = _HERE.parents[1]
 sys.path.insert(0, str(_REPO))
 sys.path.insert(0, str(_HERE))
 
-from gandalf.trapi import response_results, to_fragments  # noqa: E402
+from gandalf.trapi import (  # noqa: E402
+    knowledge_graph_edges,
+    response_results,
+    to_fragments,
+)
 
 #: Where ``--synthetic`` graphs are cached between runs.
 DEFAULT_CACHE_DIR = _REPO / "bench_results" / "cache"
@@ -144,8 +148,9 @@ def lookup_kwargs(body: dict) -> dict:
     """Map a request's ``parameters`` onto ``lookup()`` arguments, as the server does.
 
     Like the server, this asks for edge attributes as their stored JSON
-    (``attributes_as_json``) and for results written as JSON
-    (``results_as_json``); ``serialize`` turns them into orjson Fragments.
+    (``attributes_as_json``) and for results and knowledge-graph edges
+    written as JSON (``results_as_json``, ``kg_edges_as_json``);
+    ``serialize`` turns them into orjson Fragments.
     """
     params = body.get("parameters") or {}
     return {
@@ -155,6 +160,7 @@ def lookup_kwargs(body: dict) -> dict:
         "filter_config": params.get("filter_config"),
         "attributes_as_json": True,
         "results_as_json": True,
+        "kg_edges_as_json": True,
     }
 
 
@@ -233,7 +239,7 @@ def fingerprint(response: dict) -> str:
     nodes to the same edges.
     """
     message = response["message"]
-    kg_edges = message["knowledge_graph"]["edges"]
+    kg_edges = knowledge_graph_edges(response)
     aux_graphs = message.get("auxiliary_graphs") or {}
 
     def describe(edge_id: str) -> tuple:
@@ -347,19 +353,20 @@ def bench_query(
         "median_ms": statistics.median(runs_ms),
         "min_ms": min(runs_ms),
         "kg_nodes": len(message["knowledge_graph"]["nodes"]),
-        "kg_edges": len(message["knowledge_graph"]["edges"]),
+        "kg_edges": 0,
         "serialize_ms": serialize_ms,
         "response_bytes": response_bytes,
     }
     del response, message
 
-    # The serialized response's results are orjson Fragments by now, which
-    # cannot be read back: count and fingerprint the profiled run's instead,
-    # decoding any written as JSON.
+    # The serialized response's results and knowledge-graph edges are
+    # orjson Fragments by now, which cannot be read back: count and
+    # fingerprint the profiled run's instead, decoding any written as JSON.
     profiled_ms, profiled = run_once(graph, body, bmt, profile=True)
     on_run("profiled ", profiled_ms)
     tree = profile_tree(profiled) or {}
     record["results"] = len(response_results(profiled))
+    record["kg_edges"] = len(knowledge_graph_edges(profiled))
     # "QueryTooLarge" or "Timeout" when the lookup was refused or cut short:
     # its zero results are then not the query's answer.
     record["status"] = profiled.get("status")

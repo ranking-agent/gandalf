@@ -29,6 +29,12 @@ keeps some of itself as JSON, so the server can serialize it as it is:
   ``bytes``: read (and change) them through
   ``gandalf.trapi.node_attributes(node)``.
 
+The knowledge-graph edges themselves stay a dict for annotators: the server
+writes them as JSON (``kg_edges_as_json``) only for requests that run none.
+Code that may meet a response built that way reads the edges through
+``gandalf.trapi.knowledge_graph_edges(response)`` and adds to them with
+``gandalf.trapi.add_knowledge_graph_edges(response, edges)``.
+
 Edges and results an annotator adds are plain Python objects as always.
 """
 

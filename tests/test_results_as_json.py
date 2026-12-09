@@ -111,10 +111,12 @@ def _served(response: dict) -> tuple:
     """The message as the server serializes it, plus the KG key order."""
     to_fragments(response)
     message = response["message"]
+    data = orjson.dumps(message)
     return (
-        orjson.dumps(message),
+        data,
         list(message["knowledge_graph"]["nodes"]),
-        list(message["knowledge_graph"]["edges"]),
+        # As served: the edges may be one Fragment by now.
+        list(orjson.loads(data)["knowledge_graph"]["edges"]),
         list(message.get("auxiliary_graphs", {})),
     )
 
@@ -128,6 +130,14 @@ def _check(monkeypatch, graph, query, bmt, block, **kwargs):  # noqa: F811
     response = lookup(graph, query, bmt=bmt, results_as_json=True, **kwargs)
     written = [r for r in response["message"]["results"] if type(r) is bytes]
     assert _served(response) == _served(reference)
+    # ...and with the knowledge-graph edges written as JSON too.
+    with_edges = lookup(
+        graph, query, bmt=bmt, results_as_json=True, kg_edges_as_json=True, **kwargs
+    )
+    edges = with_edges["message"]["knowledge_graph"]["edges"]
+    if written:
+        assert type(edges) is bytes
+    assert _served(with_edges) == _served(reference)
     return written
 
 

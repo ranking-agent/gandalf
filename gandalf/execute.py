@@ -118,9 +118,10 @@ def orjson_default(obj: Any) -> Any:
     if isinstance(obj, set):
         return list(obj)
     if isinstance(obj, bytes):
-        # Edge attributes' stored JSON, or results written as JSON.  Correct,
-        # but slow per entry: responses convert these up front with
-        # to_fragments; this only catches one that was missed.
+        # Edge attributes' stored JSON, or results or knowledge-graph edges
+        # written as JSON.  Correct, but slow per entry: responses convert
+        # these up front with to_fragments; this only catches one that was
+        # missed.
         return orjson.Fragment(obj)
     raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
@@ -158,8 +159,8 @@ def run_query(
         raw: The request body as a dict.
         profile: Emit per-stage timings into ``message.logs``.
         deadline: The query's time budget, if any.
-        as_json: Carry edge attributes and single-path results as stored
-            JSON bytes for an orjson caller (the production path).  False
+        as_json: Carry edge attributes, results and knowledge-graph edges
+            as JSON bytes for an orjson caller (the production path).  False
             yields plain Python objects, which FastAPI's response validation
             needs.
 
@@ -188,6 +189,10 @@ def run_query(
         deadline=deadline,
         attributes_as_json=as_json,
         results_as_json=as_json,
+        # Annotators may read the knowledge-graph edges as the dict they
+        # have always been, so the edges are only written as JSON when none
+        # will run.
+        kg_edges_as_json=as_json and not annotator_config,
         pairs=params.get("pairs"),
         exclude_results=params.get("exclude_results", False),
         subclass_qnodes=params.get("subclass_qnodes"),
