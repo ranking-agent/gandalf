@@ -53,6 +53,7 @@ ENV/
 *.pkl
 *.tar.gz
 *.bin
+*.dict
 
 # OS
 .DS_Store
