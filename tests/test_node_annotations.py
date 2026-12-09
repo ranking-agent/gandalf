@@ -303,6 +303,7 @@ class TestAnnotatorService:
 # integration tests above.
 
 import asyncio  # noqa: E402
+import logging  # noqa: E402
 
 from gandalf.node_annotations import (  # noqa: E402
     AnnotationCache,
@@ -447,3 +448,38 @@ def test_cache_remembers_nothing_available_too(tmp_path):
 
     _run_annotation(["A:1"], 10, got.update, cache_path=cache, annotate=counting)
     assert calls == []  # not asked again
+
+
+def test_unannotated_curies_are_counted_once_at_the_end(tmp_path, caplog):
+    cache = tmp_path / "annotations.jsonl"
+
+    async def some(batch):
+        return {c: ({"symbol": c} if c.endswith("1") else {}) for c in batch}
+
+    with caplog.at_level(logging.INFO, logger="gandalf.node_annotations"):
+        _run_annotation(
+            ["A:1", "A:2", "A:3"], 2, {}.update, cache_path=cache, annotate=some
+        )
+    assert "2 CURIEs have no annotation" in caplog.text
+
+    # A rerun counts the misses it took from the cache as well.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="gandalf.node_annotations"):
+        _run_annotation(
+            ["A:1", "A:2", "A:3"], 2, {}.update, cache_path=cache, annotate=some
+        )
+    assert "2 CURIEs have no annotation" in caplog.text
+
+
+def test_biothings_client_misses_are_not_logged_while_annotating(caplog):
+    client_logger = logging.getLogger("biothings.client")
+    before = client_logger.level
+
+    async def noisy(batch):
+        client_logger.warning("%d input query terms found no hit", len(batch))
+        return {c: {"symbol": c} for c in batch}
+
+    with caplog.at_level(logging.INFO):
+        _run_annotation(["A:1", "A:2"], 10, {}.update, annotate=noisy)
+    assert "found no hit" not in caplog.text
+    assert client_logger.level == before  # restored afterwards

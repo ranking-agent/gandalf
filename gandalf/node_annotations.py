@@ -41,6 +41,7 @@ fetches only what it does not have yet.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from pathlib import Path
 from typing import (
@@ -62,6 +63,14 @@ import orjson
 from gandalf.biolink import NAMED_THING
 
 logger = logging.getLogger(__name__)
+
+# biothings_client, which the Annotator queries through, warns "N input query
+# terms found no hit" for every lookup with a miss.  The Annotator's optional
+# "extra" lookup sends every chemical to a source that covers only a few, so a
+# whole-graph run prints one such warning per batch even when every CURIE was
+# annotated.  It is held to ERROR while annotating; _annotate_batches logs
+# one count of the CURIEs that really came back with nothing instead.
+_BIOTHINGS_CLIENT_LOGGER = "biothings.client"
 
 # TRAPI attribute_type_id used by the Annotator service for its payload.
 BIOTHINGS_ANNOTATIONS_ATTRIBUTE_TYPE_ID = "biothings_annotations"
@@ -420,10 +429,15 @@ async def _annotate_batches(
         annotator = annotator_cls()
         annotate = annotator.annotate_curie_list
 
+    unannotated: List[str] = []
     if cache is not None:
+        wanted = set(curies)
         cached = cache.annotations()
         if cached:
-            on_batch({c: a for c, a in cached.items() if c in set(curies)})
+            on_batch({c: a for c, a in cached.items() if c in wanted})
+        unannotated.extend(
+            c for c, a in cache.known.items() if a is None and c in wanted
+        )
         pending = [c for c in curies if c not in cache.known]
         logger.info(
             "  %s CURIEs already in %s; fetching %s",
@@ -445,6 +459,7 @@ async def _annotate_batches(
             sleep=sleep,
         )
         answers = {curie: clean_annotation(result) for curie, result in results.items()}
+        unannotated.extend(c for c, a in answers.items() if a is None)
         if cache is not None:
             cache.record(answers)
         on_batch({c: a for c, a in answers.items() if a is not None})
@@ -452,6 +467,13 @@ async def _annotate_batches(
             "  annotated %s/%s CURIEs...",
             f"{min(start + batch_size, len(curies)):,}",
             f"{len(curies):,}",
+        )
+    if unannotated:
+        logger.info(
+            "  %s CURIEs have no annotation in the Annotator's sources "
+            "(first few: %s)",
+            f"{len(unannotated):,}",
+            ", ".join(unannotated[:5]),
         )
     if failed:
         logger.warning(
@@ -485,17 +507,30 @@ def _run_annotation(
 
     logger.info("Annotating %s nodes via biothings_annotator...", f"{len(curies):,}")
     cache = AnnotationCache(cache_path) if cache_path else None
-    asyncio.run(
-        _annotate_batches(
-            curies,
-            batch_size,
-            on_batch,
-            annotate=annotate,
-            attempts=attempts,
-            cache=cache,
+    with _quiet_biothings_client():
+        asyncio.run(
+            _annotate_batches(
+                curies,
+                batch_size,
+                on_batch,
+                annotate=annotate,
+                attempts=attempts,
+                cache=cache,
+            )
         )
-    )
     return len(curies)
+
+
+@contextlib.contextmanager
+def _quiet_biothings_client():
+    """Hold biothings_client's logger to ERROR for the duration (see above)."""
+    client_logger = logging.getLogger(_BIOTHINGS_CLIENT_LOGGER)
+    previous = client_logger.level
+    client_logger.setLevel(logging.ERROR)
+    try:
+        yield
+    finally:
+        client_logger.setLevel(previous)
 
 
 def fetch_annotations(
