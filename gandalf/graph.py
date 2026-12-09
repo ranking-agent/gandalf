@@ -296,6 +296,31 @@ class EdgePropertyStore:
             np.asarray(self._sources_idx[edge_idxes], dtype=np.int64),
         )
 
+    def pool_values(self, field: str, edge_idxes: np.ndarray) -> list:
+        """Each edge's interned *field* value: the pool's own objects (do not
+        change them), in a list parallel to *edge_idxes*.
+
+        One read of the index array for all the edges, where
+        :meth:`get_qualifiers` and its like read it an edge at a time.
+
+        Args:
+            field: ``"qualifiers"``, ``"sources"`` or ``"kl_at"`` (the
+                ``(knowledge_level, agent_type)`` pair).
+            edge_idxes: Forward-CSR positions of the edges.
+        """
+        indices, pool = self._pool_of(field)
+        return [pool[code] for code in indices[edge_idxes].tolist()]
+
+    def _pool_of(self, field: str) -> tuple:
+        """The (index array, pool) holding *field*."""
+        if field == "qualifiers":
+            return self._quals_idx, self._quals_pool
+        if field == "sources":
+            return self._sources_idx, self._sources_pool
+        if field == "kl_at":
+            return self._kl_at_idx, self._kl_at_pool
+        raise KeyError(field)
+
     def pool_mask(self, field: str, edge_idxes: np.ndarray, test) -> np.ndarray:
         """Whether each edge's interned *field* value passes *test*.
 
@@ -312,11 +337,7 @@ class EdgePropertyStore:
         Returns:
             A boolean array parallel to *edge_idxes*.
         """
-        indices, pool = {
-            "qualifiers": (self._quals_idx, self._quals_pool),
-            "sources": (self._sources_idx, self._sources_pool),
-            "kl_at": (self._kl_at_idx, self._kl_at_pool),
-        }[field]
+        indices, pool = self._pool_of(field)
         codes, inverse = np.unique(indices[edge_idxes], return_inverse=True)
         passed = np.fromiter(
             (test(pool[code]) for code in codes.tolist()),

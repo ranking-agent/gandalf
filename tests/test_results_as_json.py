@@ -371,3 +371,237 @@ def test_server_default_serializes_a_stray_block(server):
     block = b'{"node_bindings":{}},{"node_bindings":{}}'
     data = orjson.dumps({"results": [block]}, default=orjson_default)
     assert data == b'{"results":[{"node_bindings":{}},{"node_bindings":{}}]}'
+
+
+# ---------------------------------------------------------------------------
+# Results that bind an inferred edge
+# ---------------------------------------------------------------------------
+
+
+def _jsonl(path, records):
+    path.write_text("".join(orjson.dumps(record).decode() + "\n" for record in records))
+    return str(path)
+
+
+@pytest.fixture
+def two_hierarchies_graph(tmp_path):
+    """Chemicals under one superclass and diseases under another, joined by
+    edges between children, between a child and a superclass, between the
+    superclasses themselves, and one stored disease-to-chemical."""
+    from gandalf.loader import build_graph_from_jsonl
+
+    chemicals = ["CHEBI:1", "CHEBI:11", "CHEBI:12"]
+    diseases = ["MONDO:1", "MONDO:11", "MONDO:12"]
+    nodes = [
+        {"id": node, "name": node, "category": [category]}
+        for ids, category in (
+            (chemicals, "biolink:ChemicalEntity"),
+            (diseases, "biolink:Disease"),
+        )
+        for node in ids
+    ]
+    triples = [
+        ("CHEBI:11", "biolink:subclass_of", "CHEBI:1"),
+        ("CHEBI:12", "biolink:subclass_of", "CHEBI:1"),
+        ("MONDO:11", "biolink:subclass_of", "MONDO:1"),
+        ("MONDO:12", "biolink:subclass_of", "MONDO:1"),
+        ("CHEBI:11", "biolink:treats", "MONDO:11"),
+        ("CHEBI:12", "biolink:treats", "MONDO:11"),
+        ("CHEBI:11", "biolink:treats", "MONDO:1"),
+        ("CHEBI:1", "biolink:treats", "MONDO:12"),
+        ("CHEBI:1", "biolink:treats", "MONDO:1"),
+        ("CHEBI:1", "biolink:affects", "MONDO:1"),
+        ("MONDO:12", "biolink:related_to", "CHEBI:12"),
+    ]
+    edges = [
+        {
+            "id": f"edge_{i}",
+            "subject": subj,
+            "predicate": predicate,
+            "object": obj,
+            "sources": [
+                {
+                    "resource_id": "infores:ctd",
+                    "resource_role": "primary_knowledge_source",
+                }
+            ],
+            "knowledge_level": "knowledge_assertion",
+            "agent_type": "manual_agent",
+        }
+        for i, (subj, predicate, obj) in enumerate(triples)
+    ]
+    return build_graph_from_jsonl(
+        _jsonl(tmp_path / "edges.jsonl", edges), _jsonl(tmp_path / "nodes.jsonl", nodes)
+    )
+
+
+HIERARCHY_QUERIES = {
+    # One result from many paths, expanded at both ends, with direct and
+    # inverse matches: inferred edges through one subclass edge and two.
+    "both_ends": _query(
+        {"n0": {"ids": ["CHEBI:1"]}, "n1": {"ids": ["MONDO:1"]}},
+        {"e0": _edge("n0", "n1", "biolink:related_to")},
+    ),
+    "both_ends_backwards": _query(
+        {"n0": {"ids": ["CHEBI:1"]}, "n1": {"ids": ["MONDO:1"]}},
+        {"e0": _edge("n1", "n0", "biolink:related_to")},
+    ),
+    # Children and superclass pinned together: a child is a result of its
+    # own and an expansion of its superclass's.
+    "children_pinned_too": _query(
+        {
+            "n0": {"ids": ["CHEBI:1", "CHEBI:11"]},
+            "n1": {"ids": ["MONDO:11", "MONDO:1", "MONDO:12"]},
+        },
+        {"e0": _edge("n0", "n1", "biolink:treats")},
+    ),
+    "one_end": _query(
+        {"n0": {"categories": ["biolink:ChemicalEntity"]}, "n1": {"ids": ["MONDO:1"]}},
+        {"e0": _edge("n0", "n1", "biolink:treats")},
+    ),
+    # Two qedges, each expanded: a result binds two inferred edges.
+    "two_edges": _query(
+        {"n0": {"ids": ["CHEBI:1"]}, "n1": {"ids": ["MONDO:1"]}},
+        {
+            "e0": _edge("n0", "n1", "biolink:treats"),
+            "e1": _edge("n1", "n0", "biolink:related_to"),
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("inferred_json", [False, True])
+@pytest.mark.parametrize("multi_path_json", [False, True])
+@pytest.mark.parametrize("block", [1, 4096])
+@pytest.mark.parametrize("dehydrated", [False, True])
+@pytest.mark.parametrize("name", list(HIERARCHY_QUERIES))
+def test_same_bytes_with_inferred_edges(
+    monkeypatch,
+    two_hierarchies_graph,
+    bmt,
+    name,
+    dehydrated,
+    block,
+    multi_path_json,
+    inferred_json,
+):
+    """Results binding inferred edges serialize the same written or built."""
+    monkeypatch.setattr(lookup_module, "_INFERRED_JSON", inferred_json)
+    monkeypatch.setattr(lookup_module, "_MULTI_PATH_JSON", multi_path_json)
+    written = _check(
+        monkeypatch,
+        two_hierarchies_graph,
+        HIERARCHY_QUERIES[name],
+        bmt,
+        block,
+        dehydrated=dehydrated,
+    )
+    assert bool(written) or not (inferred_json and multi_path_json)
+
+
+@pytest.mark.parametrize("name", list(HIERARCHY_QUERIES))
+def test_inferred_results_are_written_as_json(two_hierarchies_graph, bmt, name):
+    """No result binding an inferred edge is left to the per-result loop."""
+    response = lookup(
+        two_hierarchies_graph, HIERARCHY_QUERIES[name], bmt=bmt, results_as_json=True
+    )
+    message = response["message"]
+    assert all(type(r) is bytes for r in message["results"])
+    inferred = {
+        edge_id
+        for edge_id, edge in message["knowledge_graph"]["edges"].items()
+        if edge["knowledge_level"] == "logical_entailment"
+    }
+    assert inferred and len(inferred) == len(message["auxiliary_graphs"])
+    bound = {
+        edge_id
+        for result in response_results(response)
+        for binding in result["analyses"][0]["edge_bindings"].values()
+        for edge_id in binding["ids"]
+    }
+    assert inferred <= bound
+
+
+@pytest.mark.parametrize("dehydrated", [False, True])
+@pytest.mark.parametrize("name", list(SIBLING_QUERIES) + ["direct_and_inferred"])
+def test_same_bytes_without_inferred_json(
+    monkeypatch, request, bmt, name, dehydrated
+):  # noqa: F811
+    """With inferred results left to the loop, nothing changes either."""
+    monkeypatch.setattr(lookup_module, "_INFERRED_JSON", False)
+    if name in SIBLING_QUERIES:
+        graph, query = request.getfixturevalue("multi_child_graph"), SIBLING_QUERIES
+    else:
+        graph, query = request.getfixturevalue("graph"), QUERIES
+    _check(monkeypatch, graph, query[name], bmt, 4096, dehydrated=dehydrated)
+
+
+DEEP_QUERIES = {
+    # T2D is a subclass of diabetes mellitus, itself a subclass of
+    # MONDO:0004995: an edge to T2D is two subclass_of edges below it.
+    "two_deep": ["MONDO:0004995"],
+    # ...and one below diabetes mellitus, pinned too, by the first of them.
+    "two_deep_and_one_deep": ["MONDO:0004995", "MONDO:0005015"],
+}
+
+
+@pytest.mark.parametrize("dehydrated", [False, True])
+@pytest.mark.parametrize("name", list(DEEP_QUERIES))
+def test_deeper_subclass_matches_are_written_as_json(
+    monkeypatch, graph, bmt, name, dehydrated
+):  # noqa: F811
+    """A subclass match two edges deep is written as JSON too, with its
+    whole chain of subclass_of edges."""
+    query = _query(
+        {"n0": {"ids": [METFORMIN]}, "n1": {"ids": DEEP_QUERIES[name]}},
+        {"e0": _edge("n0", "n1", "biolink:treats")},
+    )
+    _check(
+        monkeypatch, graph, query, bmt, 4096, subclass_depth=2, dehydrated=dehydrated
+    )
+    response = lookup(
+        graph,
+        query,
+        bmt=bmt,
+        results_as_json=True,
+        subclass_depth=2,
+        dehydrated=dehydrated,
+    )
+    results = response["message"]["results"]
+    assert results and all(type(r) is bytes for r in results)
+
+
+@pytest.mark.parametrize("name", list(DEEP_QUERIES))
+def test_same_bytes_with_deeper_matches_left_to_the_loop(
+    monkeypatch, graph, bmt, name
+):  # noqa: F811
+    monkeypatch.setattr(lookup_module, "_INFERRED_JSON", False)
+    query = _query(
+        {"n0": {"ids": [METFORMIN]}, "n1": {"ids": DEEP_QUERIES[name]}},
+        {"e0": _edge("n0", "n1", "biolink:treats")},
+    )
+    _check(monkeypatch, graph, query, bmt, 4096, subclass_depth=2)
+
+
+def test_inferred_edge_ids_that_collide_are_left_to_the_loop(
+    monkeypatch, two_hierarchies_graph, bmt
+):
+    """Two inferred edges whose joined IDs spell the same are one KG entry,
+    holding whichever was built first: the loop decides, as it always has."""
+    # CHEBI:11 treats MONDO:11 (edge_4) is inferred through CHEBI:11's
+    # subclass edge (edge_0), and CHEBI:12 treats MONDO:11 (edge_5) through
+    # CHEBI:12's (edge_1): renamed, both inferred edges are "a_b_c".
+    renamed = {"edge_4": "a_b", "edge_0": "c", "edge_5": "a", "edge_1": "b_c"}
+    _with_ids(
+        monkeypatch,
+        two_hierarchies_graph,
+        lambda i, edge_id: renamed.get(edge_id, edge_id),
+    )
+    query = _query(
+        {"n0": {"ids": ["CHEBI:1"]}, "n1": {"ids": ["MONDO:11"]}},
+        {"e0": _edge("n0", "n1", "biolink:treats")},
+    )
+    written = _check(monkeypatch, two_hierarchies_graph, query, bmt, 4096)
+    assert not written
+    response = lookup(two_hierarchies_graph, query, bmt=bmt)
+    assert "a_b_c" in response["message"]["knowledge_graph"]["edges"]

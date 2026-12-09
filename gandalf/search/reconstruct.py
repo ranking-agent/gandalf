@@ -288,33 +288,38 @@ def reconstruct_paths(
         unique_node_indices = np.unique(paths_nodes[:, :num_node_cols])
         node_cache: dict = {}
         node_id_cache: dict = {}
-        name_store = getattr(graph, "node_name_store", None)
-        category_index = getattr(graph, "node_categories", None)
-        if (
-            lightweight
-            and bmt is not None
-            and name_store is not None
-            and category_index is not None
-        ):
-            _dehydrated_node_cache(
-                graph,
-                bmt,
-                unique_node_indices,
-                name_store,
-                category_index,
-                node_cache,
-                node_id_cache,
-            )
-        else:
-            _node_cache_from_records(
-                graph,
-                bmt,
-                lightweight,
-                unique_node_indices,
-                node_cache,
-                node_id_cache,
-                attributes_as_json=attributes_as_json and not lightweight,
-            )
+
+        def cache_nodes(node_indices: np.ndarray) -> None:
+            """Fill the node caches for *node_indices*."""
+            name_store = getattr(graph, "node_name_store", None)
+            category_index = getattr(graph, "node_categories", None)
+            if (
+                lightweight
+                and bmt is not None
+                and name_store is not None
+                and category_index is not None
+            ):
+                _dehydrated_node_cache(
+                    graph,
+                    bmt,
+                    node_indices,
+                    name_store,
+                    category_index,
+                    node_cache,
+                    node_id_cache,
+                )
+            else:
+                _node_cache_from_records(
+                    graph,
+                    bmt,
+                    lightweight,
+                    node_indices,
+                    node_cache,
+                    node_id_cache,
+                    attributes_as_json=attributes_as_json and not lightweight,
+                )
+
+        cache_nodes(unique_node_indices)
         prof.add_metric("unique_nodes", int(len(unique_node_indices)))
 
     t_cache_end = time.perf_counter()
@@ -343,6 +348,7 @@ def reconstruct_paths(
         num_node_cols=num_node_cols,
         num_edges=num_edges,
         lightweight=lightweight,
+        cache_nodes=cache_nodes,
     )
 
     if DEBUG_PATHS_TSV:

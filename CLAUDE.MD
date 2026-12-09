@@ -334,21 +334,36 @@ Two rules follow:
   its place in the edge.  `tests/test_edge_attributes_json.py` checks both
   modes serialize to the same bytes.
 
+**A subclass match stands for a chain of edges.**  `query_subclass_edge`
+keeps one edge per match, the one out of the child; with `subclass_depth`
+above 1 that edge may end at a class in between.  The response is built
+from the whole chain (`_subclass_chains` reads the rest back from the same
+walk): every `subclass_of` edge goes in the KG as stored, with the classes
+in between (on no path, so `_build_response` fetches their data through
+`PathArrays.cache_nodes`), and the support graph lists the base edge then
+the chain, child to superclass.  Never emit a match's one edge as if it ran
+from the child to the superclass.  `tests/test_subclass_depth.py` covers it.
+
 **Plain results are written straight to JSON.**  The server also calls
-`lookup(..., results_as_json=True)`.  Nearly every result on a large query
-needs no inferred edge: its subclass matches are identities.
-`_single_path_json` writes all of those at once rather than building them
-one by one -- single-path results (the fast path above) and, with
-`_MULTI_PATH_JSON`, multi-path ones too: it picks them out with NumPy masks,
-works out each multi-path result's edge bindings with the loop's dedup rule
-(stored subject, predicate, stored object, and `_edge_content_key`, as
-integers via `_content_key_ids`, cached per graph), builds each unique
-edge's KG entry once, and fills a JSON template fixed by the query graph
-with each result's IDs, encoded once each.  Runs of consecutive results
-become single `bytes` entries of `message["results"]`, among the results the
-per-group loop still builds as dicts (inferred edges, edges without IDs,
-ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.  The
-rules:
+`lookup(..., results_as_json=True)`.  `_single_path_json` writes results all
+at once rather than building them one by one -- single-path results (the
+fast path above), with `_MULTI_PATH_JSON` multi-path ones too, and with
+`_INFERRED_JSON` those that bind inferred edges: it picks them out with
+NumPy masks, works out each multi-path result's edge bindings with the
+loop's dedup rule (stored subject, predicate, stored object, and
+`_edge_content_key`, as integers via `_content_key_ids`, cached per graph),
+builds each unique edge's KG entry once, and fills a JSON template fixed by
+the query graph with each result's IDs, encoded once each.  An inferred
+edge is built once per distinct (base edge, subclass edges) combination --
+its composite id, auxiliary graph and KG edge (`_inferred_edge`, shared
+with the loop) -- and the base edge, subclass edges and child nodes are
+filed in the KG where the loop would file them.  Runs of consecutive
+results become single `bytes` entries of `message["results"]`, among the
+results the per-group loop still builds as dicts (edges without IDs,
+ALL/COLLATE queries); `to_fragments` hands them to orjson as Fragments.
+The writer hands inferred results back to the loop, whole query at a time,
+when two different combinations would share a composite edge id or a chain
+edge has no ID.  The rules:
 - **Read or change results through `gandalf.trapi.response_results(response)`**
   (response annotator plugins included), which decodes them in place.
 - **Output stays byte-identical to the dict path**, results and
