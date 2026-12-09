@@ -437,7 +437,8 @@ async def _annotate_batches(
         annotator_cls, _ = _import_annotator()
 
         def new_annotate() -> Annotate:
-            return annotator_cls().annotate_curie_list
+            annotate_batch: Annotate = annotator_cls().annotate_curie_list
+            return annotate_batch
 
     else:
         shared = annotate
