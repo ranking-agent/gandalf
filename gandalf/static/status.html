@@ -55,6 +55,8 @@
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; }
   td a { color: inherit; }
+  td.when { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td.submitter { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   td.query { color: var(--ink-2); max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .empty { color: var(--muted); padding: 8px; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin-top: 6px; }
@@ -107,11 +109,11 @@
       <details><summary>Show as a table</summary><table id="wait-table"></table></details>
     </div>
 
-    <h2>Alerts <span id="alerts-sub" class="meta"></span></h2>
-    <div class="card"><table id="alerts"></table></div>
-
     <h2>Workers</h2>
     <div class="card"><table id="workers"></table></div>
+
+    <h2>Alerts <span id="alerts-sub" class="meta"></span></h2>
+    <div class="card"><table id="alerts"></table></div>
 
     <h2>Recent jobs</h2>
     <div class="card"><table id="jobs"></table></div>
@@ -150,6 +152,16 @@
   const fmtS = (s) => s == null ? "–" : s < 10 ? s.toFixed(2) + "s" : s < 120 ? s.toFixed(1) + "s" : s < 7200 ? (s / 60).toFixed(1) + "m" : (s / 3600).toFixed(1) + "h";
   const fmtB = (b) => b == null ? "–" : b < 1024 ? b + " B" : b < 1048576 ? (b / 1024).toFixed(1) + " KB" : b < 1073741824 ? (b / 1048576).toFixed(1) + " MB" : (b / 1073741824).toFixed(2) + " GB";
   const fmtT = (epoch) => epoch == null ? "–" : new Date(epoch * 1000).toLocaleTimeString();
+  // An event's date and time: "Dec 10, 14:03:22", with the year when it is not
+  // this one; the cell's tooltip has the full local and UTC timestamps.
+  const fmtD = (epoch) => {
+    if (epoch == null) return "–";
+    const d = new Date(epoch * 1000), opts = {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit"};
+    if (d.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+    return d.toLocaleString(undefined, opts);
+  };
+  const when = (epoch) => epoch == null ? td("–") :
+    `<td class="when" title="${esc(new Date(epoch * 1000).toString() + "\n" + new Date(epoch * 1000).toISOString())}">${esc(fmtD(epoch))}</td>`;
   const ago = (s) => s == null ? "–" : s < 60 ? Math.round(s) + "s ago" : fmtS(s) + " ago";
   const badge = (kind, text) => `<span class="badge ${esc(kind)}"><span class="dot"></span>${esc(text || kind)}</span>`;
   const outcomeIcon = {ok: "✓", timeout: "⏱", expired: "⏱", error: "✕", poisoned: "☠", refused: "⛔"};
@@ -174,6 +186,10 @@
       "<tbody>" + rows.map((r) => "<tr>" + r.join("") + "</tr>").join("") + "</tbody>";
   };
   const td = (v, cls) => `<td class="${cls || ""}">${v}</td>`;
+  // The TRAPI query's top-level "submitter", as the client named itself.
+  const submitterCell = (q) => q && q.submitter
+    ? `<td class="submitter" title="${esc(q.submitter)}">${esc(q.submitter)}</td>`
+    : td("<span class=\"meta\">–</span>");
 
   function tiles(d) {
     const out = [];
@@ -240,7 +256,7 @@
     svg.querySelectorAll(".hit").forEach((r) => {
       r.addEventListener("mousemove", (e) => {
         const b = buckets[+r.dataset.i];
-        tip.innerHTML = `<b>${fmtT(b.minute)}</b><br>✓ ok ${b.ok} · ⏱ timed out ${b.timed_out} · ✕ failed ${b.failed}`;
+        tip.innerHTML = `<b>${fmtD(b.minute)}</b><br>✓ ok ${b.ok} · ⏱ timed out ${b.timed_out} · ✕ failed ${b.failed}`;
         tip.style.display = "block"; tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px";
       });
       r.addEventListener("mouseleave", () => { tip.style.display = "none"; });
@@ -321,7 +337,7 @@
         const b = buckets[i], jobs = b.ok + b.timed_out + b.failed;
         cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
         const key = (c) => `<span style="display:inline-block;width:12px;height:2px;background:${c};vertical-align:3px;margin-right:4px"></span>`;
-        tip.innerHTML = `<b>${fmtT(b.minute)}</b> · ${fmtN(jobs)} job${jobs === 1 ? "" : "s"}` + (jobs
+        tip.innerHTML = `<b>${fmtD(b.minute)}</b> · ${fmtN(jobs)} job${jobs === 1 ? "" : "s"}` + (jobs
           ? `<br>${key("var(--wait-p95)")}p95 ${fmtS(b.wait_p95_s)}<br>${key("var(--wait-p50)")}p50 ${fmtS(b.wait_p50_s)}<br><span class="meta">longest ${fmtS(b.wait_max_s)}</span>`
           : "");
         tip.style.display = "block"; tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px";
@@ -330,7 +346,7 @@
     }
     const rows = buckets.filter((b) => b.wait_max_s != null).reverse();
     table($("wait-table"), [{label: "Minute"}, {label: "Jobs", num: true}, {label: "p50", num: true}, {label: "p95", num: true}, {label: "Longest", num: true}],
-      rows.map((b) => [td(fmtT(b.minute)), td(fmtN(b.ok + b.timed_out + b.failed), "num"), td(fmtS(b.wait_p50_s), "num"), td(fmtS(b.wait_p95_s), "num"), td(fmtS(b.wait_max_s), "num")]),
+      rows.map((b) => [when(b.minute), td(fmtN(b.ok + b.timed_out + b.failed), "num"), td(fmtS(b.wait_p50_s), "num"), td(fmtS(b.wait_p95_s), "num"), td(fmtS(b.wait_max_s), "num")]),
       "No jobs finished in the last hour.");
   }
   window.addEventListener("resize", () => { if (lastWait.length) waitChart(lastWait); });
@@ -338,7 +354,7 @@
   function render(d) {
     $("mode").className = "badge " + (d.mode === "queue" ? "ok" : "idle");
     $("mode").lastElementChild.textContent = d.mode + " mode";
-    $("generated").textContent = "as of " + new Date(d.generated_at).toLocaleTimeString();
+    $("generated").textContent = "as of " + fmtD(new Date(d.generated_at).getTime() / 1000);
     tiles(d);
     $("queue-section").style.display = d.queue ? "" : "none";
     if (d.queue) {
@@ -348,7 +364,7 @@
       $("alerts-sub").textContent = al.slack ? "· Slack on for " + al.kinds.length + " kinds" : "· Slack not configured (GANDALF_SLACK_WEBHOOK_URL)";
       const sevIcon = {info: "ℹ", warning: "⚠", critical: "‼"};
       table($("alerts"), [{label: "When"}, {label: "Severity"}, {label: "Event"}, {label: "Detail"}],
-        al.recent.map((a) => [td(fmtT(a.at)), td(badge(a.severity, sevIcon[a.severity] + " " + a.severity)),
+        al.recent.map((a) => [when(a.at), td(badge(a.severity, sevIcon[a.severity] + " " + a.severity)),
           td(`<b>${esc(a.title)}</b><br><span class="meta">${esc(a.kind)}</span>`),
           td(esc(a.detail) + (Object.keys(a.fields).length ? `<br><span class="meta">${Object.entries(a.fields).map(([k, v]) => esc(k) + ": " + esc(v)).join(" · ")}</span>` : ""))]),
         "Nothing has happened worth a message.");
@@ -362,15 +378,15 @@
           td(fmtB(r.rss_anon_kb * 1024) + (r.startup_anon_kb ? `<br><span class="meta" title="${esc(r.startup_memory || "")}">${fmtB(r.startup_anon_kb * 1024)} at start</span>` : ""), "num"), td(ago(r.age_s), "num")]),
         "No worker has reported. Start one with: python -m gandalf.worker");
       const jobs = (d.jobs && d.jobs.recent) || [];
-      table($("jobs"), [{label: "Finished"}, {label: "Job"}, {label: "Mode"}, {label: "Outcome"}, {label: "Waited", num: true}, {label: "Ran", num: true}, {label: "Size", num: true}, {label: "Worker"}, {label: "Query"}],
-        jobs.map((j) => [td(fmtT(j.finished_at)), td(esc(j.job_id.slice(0, 8)), "mono"), td(esc(j.mode)), td(outcome(j.outcome) + (j.deliveries > 1 ? ` <span class="meta">attempt ${esc(j.deliveries)}</span>` : "")),
-          td(fmtS(j.wait_s), "num"), td(fmtS(j.duration_s), "num"), td(fmtB(j.bytes), "num"), td(esc(j.worker || ""), "mono"), td(esc(querySummary(j.query)), "query")]),
+      table($("jobs"), [{label: "Finished"}, {label: "Job"}, {label: "Mode"}, {label: "Outcome"}, {label: "Waited", num: true}, {label: "Ran", num: true}, {label: "Size", num: true}, {label: "Worker"}, {label: "Submitter"}, {label: "Query"}],
+        jobs.map((j) => [when(j.finished_at), td(esc(j.job_id.slice(0, 8)), "mono"), td(esc(j.mode)), td(outcome(j.outcome) + (j.deliveries > 1 ? ` <span class="meta">attempt ${esc(j.deliveries)}</span>` : "")),
+          td(fmtS(j.wait_s), "num"), td(fmtS(j.duration_s), "num"), td(fmtB(j.bytes), "num"), td(esc(j.worker || ""), "mono"), submitterCell(j.query), td(esc(querySummary(j.query)), "query")]),
         "No jobs finished yet.");
       table($("pending"), [{label: "Entry"}, {label: "Worker"}, {label: "Idle", num: true}, {label: "Deliveries", num: true}],
         d.queue.pending_entries.map((p) => [td(esc(p.entry_id), "mono"), td(esc(p.consumer), "mono"), td(fmtS(p.idle_s), "num"), td(fmtN(p.deliveries), "num")]),
         "Nothing in flight.");
       table($("dead"), [{label: "When"}, {label: "Job"}, {label: "Mode"}, {label: "Deliveries", num: true}, {label: "Query"}],
-        d.queue.recent_dead_letters.map((x) => [td(fmtT(x.dead_at)), td(jobLink(x.job_id), "mono"), td(esc(x.mode)), td(fmtN(x.deliveries), "num"), td(esc(querySummary(x.query)), "query")]),
+        d.queue.recent_dead_letters.map((x) => [when(x.dead_at), td(jobLink(x.job_id), "mono"), td(esc(x.mode)), td(fmtN(x.deliveries), "num"), td(esc(querySummary(x.query)), "query")]),
         "None. A dead letter is a job that killed the worker running it, twice.");
     }
     table($("http"), [{label: "Route"}, {label: "Status"}, {label: "Count", num: true}],

@@ -298,12 +298,18 @@ def _socket_timeout(client: redis.Redis | redis.asyncio.Redis) -> Optional[float
     return None
 
 
+#: The most of a query's free-text ``submitter`` kept with each job.
+_SUBMITTER_MAX = 120
+
+
 def summarize_query(query: QueryDict) -> dict:
     """A few words about a query, for the status page and the job history.
 
     Node and edge counts, the first pinned CURIEs, categories and predicates
-    (and how many of each there are in all), and the requested timeout:
-    enough to recognise a query in a list, small enough to store with every
+    (and how many of each there are in all), the requested timeout, and the
+    TRAPI ``submitter`` the client named itself with (cut to
+    :data:`_SUBMITTER_MAX` characters), so the status page can show where
+    queries come from: enough to recognise a query in a list, small enough to store with every
     job.  The whole query of a job still on a stream is
     :meth:`JobQueue.find_job`'s to give.
 
@@ -311,11 +317,11 @@ def summarize_query(query: QueryDict) -> dict:
         >>> summarize_query({"message": {"query_graph": {
         ...     "nodes": {"n0": {"ids": ["CHEBI:6801"]}, "n1": {"categories": ["biolink:Gene"]}},
         ...     "edges": {"e0": {"subject": "n0", "object": "n1", "predicates": ["biolink:affects"]}}}},
-        ...     "parameters": {"timeout": 30}}) == {
+        ...     "parameters": {"timeout": 30}, "submitter": "infores:ars"}) == {
         ...     'nodes': 2, 'edges': 1, 'ids': ['CHEBI:6801'], 'id_count': 1,
         ...     'categories': ['biolink:Gene'], 'category_count': 1,
         ...     'predicates': ['biolink:affects'], 'predicate_count': 1,
-        ...     'timeout': 30}
+        ...     'timeout': 30, 'submitter': 'infores:ars'}
         True
         >>> summarize_query({"message": {}})
         {'nodes': 0, 'edges': 0, 'ids': [], 'id_count': 0, 'categories': [], 'category_count': 0, 'predicates': [], 'predicate_count': 0}
@@ -340,6 +346,9 @@ def summarize_query(query: QueryDict) -> dict:
     parameters = query.get("parameters") or {}
     if "timeout" in parameters:
         summary["timeout"] = parameters["timeout"]
+    submitter = query.get("submitter")
+    if isinstance(submitter, str) and submitter.strip():
+        summary["submitter"] = submitter.strip()[:_SUBMITTER_MAX]
     return summary
 
 
