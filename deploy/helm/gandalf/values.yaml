@@ -61,9 +61,8 @@ app:
     sharedData:
       mountPath: ""
       graphDir: ""
-    autoscaling:
-      enabled: false
-      replicaCount: 1
+    # The number of API pods.
+    replicaCount: 1
     loader:
       backoffLimit: 1
       ttlSecondsAfterFinished: 600

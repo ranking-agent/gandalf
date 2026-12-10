@@ -6,9 +6,7 @@ metadata:
     {{- include "gandalf.labels" . | nindent 4 }}
     service-type: server
 spec:
-  {{- if not .Values.app.gandalf.autoscaling.enabled }}
   replicas: {{ .Values.app.gandalf.replicaCount }}
-  {{- end }}
   selector:
     matchLabels:
       {{- include "gandalf.selectorLabels" . | nindent 6 }}

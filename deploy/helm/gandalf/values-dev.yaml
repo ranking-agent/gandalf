@@ -29,9 +29,7 @@ app:
     sharedData:
       mountPath: /data
       graphDir: gandalf_mmap_v1.0.2_v2.2.1
-    autoscaling:
-      enabled: false
-      replicaCount: 1
+    replicaCount: 1
     loader:
       backoffLimit: 1
       ttlSecondsAfterFinished: 600
