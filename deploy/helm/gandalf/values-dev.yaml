@@ -15,7 +15,8 @@ app:
   bl_version: 4.2.6-rc5
   gandalf:
     num_workers: 2
-    slack_webhook_url:
+    slackWebhook:
+      existingSecret: gandalf-slack
     service:
       port: 6429
       type: ClusterIP

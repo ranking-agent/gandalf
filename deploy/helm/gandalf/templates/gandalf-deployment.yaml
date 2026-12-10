@@ -73,6 +73,9 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "gandalf.fullname" . }}-configmap
+          {{- with include "gandalf.slackWebhookEnv" . }}
+          {{- . | nindent 10 }}
+          {{- end }}
           command:
             - 'gunicorn'
           args:
