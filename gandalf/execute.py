@@ -29,7 +29,13 @@ from gandalf.biolink import make_toolkit
 from gandalf.config import settings
 from gandalf.memory import rss_anon_kb
 from gandalf.search.gc_utils import gc_disabled
-from gandalf.trapi import Deadline, finalize_response, query_parameters, to_fragments
+from gandalf.trapi import (
+    Deadline,
+    add_submitter_aggregator,
+    finalize_response,
+    query_parameters,
+    to_fragments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +178,9 @@ def run_query(
     # Rehydration: skip lookup entirely, only enrich the supplied knowledge graph.
     if params.get("rehydrate") is not None:
         enrich_knowledge_graph(raw, graph)
-        return finalize_response({"message": raw["message"]}, raw, graph=graph)
+        rehydrated = finalize_response({"message": raw["message"]}, raw, graph=graph)
+        add_submitter_aggregator(rehydrated, raw)
+        return rehydrated
 
     annotator_config = params.get("annotator_config") or {}
     response = lookup(
@@ -194,6 +202,7 @@ def run_query(
     )
     if annotator_config:
         annotate_response(response, graph, annotator_config)
+    add_submitter_aggregator(cast(ResponseDict, response), raw)
     to_fragments(response)
     return cast(ResponseDict, response)
 
