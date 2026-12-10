@@ -56,7 +56,13 @@ def test_retriever_is_the_first_source_of_every_edge(graph, bmt):  # noqa: F811
 
 def test_other_and_missing_submitters_change_nothing(graph, bmt):  # noqa: F811
     plain = run(graph, bmt, query())
-    for submitter in ("infores:ars", "infores:retriever", "retriever", "my_retriever_for_x", ""):
+    for submitter in (
+        "infores:ars",
+        "infores:retriever",
+        "retriever",
+        "my_retriever_for_x",
+        "",
+    ):
         response = run(graph, bmt, query(submitter))
         assert edges(response) == edges(plain), submitter
 

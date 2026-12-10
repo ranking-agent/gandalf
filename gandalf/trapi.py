@@ -667,7 +667,7 @@ def submitter_aggregator(request: Optional[QueryDict]) -> Optional[str]:
         True
         >>> settings.submitter_aggregators = saved
     """
-    submitter = (request or {}).get("submitter")
+    submitter = request.get("submitter") if request else None
     if not isinstance(submitter, str):
         return None
     submitter = submitter.strip()
@@ -718,8 +718,9 @@ def add_submitter_aggregator(
     submitter = submitter_aggregator(request)
     if submitter is None:
         return
-    knowledge_graph = (response.get("message") or {}).get("knowledge_graph") or {}
-    edges = knowledge_graph.get("edges") or {}
+    message: dict[str, Any] = cast(dict, response.get("message") or {})
+    knowledge_graph: dict[str, Any] = message.get("knowledge_graph") or {}
+    edges: dict[str, Any] = knowledge_graph.get("edges") or {}
     # By the identity of each list seen, the list and what replaces it.  The
     # list is kept so its id cannot be reused by another while this runs.
     copies: dict[int, tuple[list, list]] = {}
@@ -738,7 +739,9 @@ def add_submitter_aggregator(
                     u for s in sources for u in (s.get("upstream_resource_ids") or [])
                 }
                 top = [
-                    s["resource_id"] for s in sources if s["resource_id"] not in upstream
+                    s["resource_id"]
+                    for s in sources
+                    if s["resource_id"] not in upstream
                 ]
                 aggregator: dict = {
                     "resource_id": submitter,
