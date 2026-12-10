@@ -36,6 +36,19 @@ _provider = None
 _tracer = None
 _initialized = False
 
+# Requests the API should make no trace for.
+# Each is a regex searched in the request's URL (``scheme://host/path``, no query string),
+# whatever its method; they are joined with commas, so don't include one here.
+_UNTRACED_URLS = (
+    "docs",
+    "openapi.json",
+    "/health$",
+    "/ready$",
+    "/metadata$",
+    # The bare root: checkers send ``HEAD /``, and ``GET /`` only redirects to the docs.
+    "^https?://[^/]+/$",
+)
+
 #: Shape of a well-formed ``pk`` baggage value (the caller's query id).
 _pk_match = re.compile(r"\A[0-9A-Za-z-]{36}\Z").match
 
@@ -279,7 +292,7 @@ def init_otel(app=None) -> None:
         FastAPIInstrumentor.instrument_app(
             app,
             tracer_provider=provider,
-            excluded_urls="docs,openapi.json",
+            excluded_urls=",".join(_UNTRACED_URLS),
             # receive/send spans are asgi events that are parts of a larger communication
             # they are more so noisy than useful, exclude them from traces
             exclude_spans=["receive", "send"],
