@@ -72,3 +72,27 @@ host:port of the Redis queue's Service.
 {{- define "gandalf.queueAddress" -}}
 {{- printf "%s-queue:%d" (include "gandalf.fullname" .) (.Values.gandalf_queue.service.port | int) -}}
 {{- end -}}
+
+{{/*
+A container's `env`, holding the Slack webhook URL read from a Secret made
+outside the chart (`app.gandalf.slackWebhook`). With no Secret named it
+renders nothing and Slack is off. With one named the reference is required,
+so a wrong name or key stops the pod from starting instead of turning Slack
+off without a word. For the same reason a values file that still sets the
+URL as a plain value, as it used to be, is refused.
+*/}}
+{{- define "gandalf.slackWebhookEnv" -}}
+{{- if .Values.app.gandalf.slack_webhook_url -}}
+{{- fail "app.gandalf.slack_webhook_url is no longer read: put the URL in a Secret and name it in app.gandalf.slackWebhook (existingSecret, key)" -}}
+{{- end -}}
+{{- with .Values.app.gandalf.slackWebhook -}}
+{{- if .existingSecret -}}
+env:
+  - name: GANDALF_SLACK_WEBHOOK_URL
+    valueFrom:
+      secretKeyRef:
+        name: {{ .existingSecret | quote }}
+        key: {{ required "app.gandalf.slackWebhook.key is required when existingSecret is set" .key | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}

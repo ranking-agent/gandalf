@@ -9,7 +9,7 @@ data:
   GRAPH_QUERY_TIMEOUT: "{{ .Values.app.GRAPH_QUERY_TIMEOUT }}"
   GANDALF_QUEUE_URL: "redis://{{ include "gandalf.queueAddress" . }}/0"
 
-  GANDALF_SLACK_WEBHOOK_URL: "{{ .Values.app.gandalf.slack_webhook_url }}"
+  # GANDALF_SLACK_WEBHOOK_URL comes from a Secret, in each Deployment's env.
   GANDALF_SLACK_ENVIRONMENT: "{{ .Values.x_trapi.maturity.value }}"
   GANDALF_SLACK_STATUS_URL: "{{ .Values.app.public_url }}/status"
 

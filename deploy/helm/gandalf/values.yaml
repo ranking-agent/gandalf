@@ -48,6 +48,14 @@ app:
     num_workers: 2
     max_path_limit: 200000
     large_result_threshold: 1000000
+    # The Slack incoming-webhook URL, read by the API and the workers from a
+    # Secret that is made outside the chart. With existingSecret empty Slack
+    # is off, and events still show under "Alerts" on /status. With it set
+    # the Secret and key must exist, or the pods do not start. Pods read the
+    # URL when they start: restart them after changing the Secret.
+    slackWebhook:
+      existingSecret: ""
+      key: webhook-url
     service:
       port: 6429
       type: ClusterIP
@@ -61,9 +69,8 @@ app:
     sharedData:
       mountPath: ""
       graphDir: ""
-    autoscaling:
-      enabled: false
-      replicaCount: 1
+    # The number of API pods.
+    replicaCount: 1
     loader:
       backoffLimit: 1
       ttlSecondsAfterFinished: 600
