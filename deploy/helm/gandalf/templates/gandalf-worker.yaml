@@ -6,9 +6,7 @@ metadata:
     {{- include "gandalf.labels" . | nindent 4 }}
     service-type: worker
 spec:
-  {{- if .Values.app.gandalf_worker.autoscaling.enabled }}
-  replicas: 1
-  {{- else }}
+  {{- if not .Values.app.gandalf_worker.autoscaling.enabled }}
   replicas: {{ .Values.app.gandalf_worker.replicaCount }}
   {{- end }}
   selector:
