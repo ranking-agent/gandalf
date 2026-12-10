@@ -645,16 +645,23 @@ def with_source_record_urls(
 
 
 def submitter_aggregator(request: Optional[QueryDict]) -> Optional[str]:
-    """The request's ``submitter``, if edges are to name it as an aggregator.
+    """The infores edges are to name as an aggregator, from the ``submitter``.
 
-    Only the infores listed in ``settings.submitter_aggregators`` are: the
-    submitter is free text any client can set.
+    ``settings.submitter_aggregators`` maps submitter prefixes to infores
+    (``prefix=infores``, comma-separated): Retriever submits as
+    ``retriever_for_<whoever submitted to it>``.  Any other submitter, or
+    none, gets None.
 
     Examples:
-        >>> saved, settings.submitter_aggregators = settings.submitter_aggregators, "infores:retriever, infores:x"
-        >>> submitter_aggregator({"submitter": " infores:retriever "})
+        >>> saved = settings.submitter_aggregators
+        >>> settings.submitter_aggregators = "retriever_for_=infores:retriever, x_=infores:x"
+        >>> submitter_aggregator({"submitter": "retriever_for_infores:ars"})
         'infores:retriever'
+        >>> submitter_aggregator({"submitter": " x_test"})
+        'infores:x'
         >>> submitter_aggregator({"submitter": "infores:ars"}) is None
+        True
+        >>> submitter_aggregator({"submitter": "Retriever_for_ars"}) is None
         True
         >>> submitter_aggregator({}) is None
         True
@@ -664,8 +671,12 @@ def submitter_aggregator(request: Optional[QueryDict]) -> Optional[str]:
     if not isinstance(submitter, str):
         return None
     submitter = submitter.strip()
-    allowed = {s.strip() for s in settings.submitter_aggregators.split(",")}
-    return submitter if submitter and submitter in allowed else None
+    for entry in settings.submitter_aggregators.split(","):
+        prefix, _, infores = entry.partition("=")
+        prefix, infores = prefix.strip(), infores.strip()
+        if prefix and infores and submitter.startswith(prefix):
+            return infores
+    return None
 
 
 def add_submitter_aggregator(
@@ -686,14 +697,15 @@ def add_submitter_aggregator(
     place.
 
     Examples:
-        >>> saved, settings.submitter_aggregators = settings.submitter_aggregators, "infores:retriever"
+        >>> saved = settings.submitter_aggregators
+        >>> settings.submitter_aggregators = "retriever_for_=infores:retriever"
         >>> chain = [
         ...     {"resource_id": "infores:gandalf", "resource_role": "aggregator_knowledge_source",
         ...      "upstream_resource_ids": ["infores:a"]},
         ...     {"resource_id": "infores:a", "resource_role": "primary_knowledge_source"}]
         >>> response = {"message": {"knowledge_graph": {"nodes": {}, "edges": {
         ...     "e0": {"sources": chain}, "e1": {"sources": chain}, "e2": {}}}}}
-        >>> add_submitter_aggregator(response, {"submitter": "infores:retriever"})
+        >>> add_submitter_aggregator(response, {"submitter": "retriever_for_infores:ars"})
         >>> edges = response["message"]["knowledge_graph"]["edges"]
         >>> edges["e0"]["sources"][0]
         {'resource_id': 'infores:retriever', 'resource_role': 'aggregator_knowledge_source', 'upstream_resource_ids': ['infores:gandalf']}

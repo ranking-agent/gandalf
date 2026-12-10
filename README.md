@@ -484,7 +484,7 @@ The server is configured via environment variables (prefixed with `GANDALF_`):
 | `GANDALF_SERVER_MATURITY` | `development` | Maturity level for TRAPI metadata |
 | `GANDALF_SERVER_LOCATION` | `RENCI` | Server location for TRAPI metadata |
 | `GANDALF_INFORES` | `infores:gandalf` | Translator infores identifier |
-| `GANDALF_SUBMITTER_AGGREGATORS` | `infores:retriever` | Comma-separated submitters (a query's top-level TRAPI `submitter`) recorded on every edge of their response as an `aggregator_knowledge_source` upstream of Gandalf's own; empty disables it |
+| `GANDALF_SUBMITTER_AGGREGATORS` | `retriever_for_=infores:retriever` | Comma-separated `prefix=infores` pairs: a query whose top-level TRAPI `submitter` starts with the prefix gets that infores on every edge as an `aggregator_knowledge_source` upstream of Gandalf's own; empty disables it |
 
 ### Automat Heartbeat
 
