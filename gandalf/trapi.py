@@ -644,6 +644,116 @@ def with_source_record_urls(
     return merged
 
 
+def submitter_aggregator(request: Optional[QueryDict]) -> Optional[str]:
+    """The infores edges are to name as an aggregator, from the ``submitter``.
+
+    ``settings.submitter_aggregators`` maps submitter prefixes to infores
+    (``prefix=infores``, comma-separated): Retriever submits as
+    ``retriever_for_<whoever submitted to it>``.  Any other submitter, or
+    none, gets None.
+
+    Examples:
+        >>> saved = settings.submitter_aggregators
+        >>> settings.submitter_aggregators = "retriever_for_=infores:retriever, x_=infores:x"
+        >>> submitter_aggregator({"submitter": "retriever_for_infores:ars"})
+        'infores:retriever'
+        >>> submitter_aggregator({"submitter": " x_test"})
+        'infores:x'
+        >>> submitter_aggregator({"submitter": "infores:ars"}) is None
+        True
+        >>> submitter_aggregator({"submitter": "Retriever_for_ars"}) is None
+        True
+        >>> submitter_aggregator({}) is None
+        True
+        >>> settings.submitter_aggregators = saved
+    """
+    submitter = request.get("submitter") if request else None
+    if not isinstance(submitter, str):
+        return None
+    submitter = submitter.strip()
+    for entry in settings.submitter_aggregators.split(","):
+        prefix, _, infores = entry.partition("=")
+        prefix, infores = prefix.strip(), infores.strip()
+        if prefix and infores and submitter.startswith(prefix):
+            return infores
+    return None
+
+
+def add_submitter_aggregator(
+    response: ResponseDict, request: Optional[QueryDict]
+) -> None:
+    """Name an allowed submitter as an aggregator on every edge, in place.
+
+    Each knowledge-graph edge's sources get, first, an
+    ``aggregator_knowledge_source`` for the submitter (see
+    :func:`submitter_aggregator`) whose upstream is the top of the edge's
+    existing chain -- the sources no other source names upstream, which is
+    Gandalf itself on a stored edge -- so the submitter can pass the edges on
+    without rewriting them.  An edge with no sources (a dehydrated response)
+    or that already names the submitter is left alone.
+
+    Source lists are interned and shared between edges, so each distinct
+    list is copied once and the copy shared in turn; none is changed in
+    place.
+
+    Examples:
+        >>> saved = settings.submitter_aggregators
+        >>> settings.submitter_aggregators = "retriever_for_=infores:retriever"
+        >>> chain = [
+        ...     {"resource_id": "infores:gandalf", "resource_role": "aggregator_knowledge_source",
+        ...      "upstream_resource_ids": ["infores:a"]},
+        ...     {"resource_id": "infores:a", "resource_role": "primary_knowledge_source"}]
+        >>> response = {"message": {"knowledge_graph": {"nodes": {}, "edges": {
+        ...     "e0": {"sources": chain}, "e1": {"sources": chain}, "e2": {}}}}}
+        >>> add_submitter_aggregator(response, {"submitter": "retriever_for_infores:ars"})
+        >>> edges = response["message"]["knowledge_graph"]["edges"]
+        >>> edges["e0"]["sources"][0]
+        {'resource_id': 'infores:retriever', 'resource_role': 'aggregator_knowledge_source', 'upstream_resource_ids': ['infores:gandalf']}
+        >>> edges["e0"]["sources"][1:] == chain, edges["e0"]["sources"] is edges["e1"]["sources"], len(chain)
+        (True, True, 2)
+        >>> edges["e2"]
+        {}
+        >>> settings.submitter_aggregators = saved
+    """
+    submitter = submitter_aggregator(request)
+    if submitter is None:
+        return
+    message: dict[str, Any] = cast(dict, response.get("message") or {})
+    knowledge_graph: dict[str, Any] = message.get("knowledge_graph") or {}
+    edges: dict[str, Any] = knowledge_graph.get("edges") or {}
+    # By the identity of each list seen, the list and what replaces it.  The
+    # list is kept so its id cannot be reused by another while this runs.
+    copies: dict[int, tuple[list, list]] = {}
+    for edge in edges.values():
+        sources = edge.get("sources")
+        if not sources:
+            continue
+        seen = copies.get(id(sources))
+        if seen is not None:
+            new = seen[1]
+        else:
+            if any(s.get("resource_id") == submitter for s in sources):
+                new = sources
+            else:
+                upstream = {
+                    u for s in sources for u in (s.get("upstream_resource_ids") or [])
+                }
+                top = [
+                    s["resource_id"]
+                    for s in sources
+                    if s["resource_id"] not in upstream
+                ]
+                aggregator: dict = {
+                    "resource_id": submitter,
+                    "resource_role": "aggregator_knowledge_source",
+                }
+                if top:
+                    aggregator["upstream_resource_ids"] = top
+                new = [aggregator, *sources]
+            copies[id(sources)] = (sources, new)
+        edge["sources"] = new
+
+
 def prune_retrieval_sources(
     sources: list[RetrievalSourceDict],
 ) -> list[RetrievalSourceDict]:

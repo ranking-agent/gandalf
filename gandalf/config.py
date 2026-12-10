@@ -37,6 +37,15 @@ class Settings(BaseSettings):
     # infores:obie with Gandalf recorded as the aggregator that returned them.
     subclass_inference_infores: str = "infores:obie"
 
+    # Tiers above Gandalf that it records on every knowledge-graph edge of
+    # their response as one more aggregator_knowledge_source, upstream of
+    # Gandalf's own, so a tier that passes the edges on need not rewrite each
+    # one's sources itself.  Comma-separated ``prefix=infores`` pairs: a query
+    # whose top-level TRAPI ``submitter`` starts with the prefix (Retriever
+    # sends ``retriever_for_<its own submitter>``) is credited to the infores.
+    # Empty disables it.
+    submitter_aggregators: str = "retriever_for_=infores:retriever"
+
     # Biolink Model version to pin the BMT Toolkit to. Must match the version
     # used by the tier 1 driver (BioPack/retriever) so qualifier/predicate
     # classification is identical across tiers. Empty uses BMT's built-in
