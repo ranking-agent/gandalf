@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from gandalf.search.lookup import (
+    _distinct_first,
     _first_of_each_key,
     _fold_keys,
     _stable_order,
@@ -36,6 +37,15 @@ def test_unique_first_matches_np_unique(values):
     np.testing.assert_array_equal(got_uniques, uniques)
     np.testing.assert_array_equal(got_first, first)
     np.testing.assert_array_equal(got_inverse, inverse.reshape(-1))
+
+
+@pytest.mark.parametrize("values", list(_cases()), ids=lambda v: f"{v.dtype}x{len(v)}")
+def test_distinct_first_matches_np_unique(values):
+    uniques, first = np.unique(values, return_index=True)
+    got_uniques, got_first = _distinct_first(values)
+    assert got_uniques.dtype == uniques.dtype
+    np.testing.assert_array_equal(got_uniques, uniques)
+    np.testing.assert_array_equal(got_first, first)
 
 
 @pytest.mark.parametrize("values", list(_cases()), ids=lambda v: f"{v.dtype}x{len(v)}")

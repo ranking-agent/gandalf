@@ -116,6 +116,10 @@ PHASES = (
     ("lookup", "lookup: other"),
 )
 
+#: Inside ``_build_response``, time is also charged to the line of these
+#: functions it was spent under, however deep in helpers.
+CALL_SITE_FUNCS = ("_build_response", "_single_path_json")
+
 #: Native frames by kind, for ``--native`` recordings: (kind, pattern),
 #: first match wins.
 NATIVE_KINDS = (
@@ -457,6 +461,7 @@ class Profile:
         # Inside _build_response
         self.build = 0
         self.build_hot_lines: Counter = Counter()
+        self.build_call_sites: Counter = Counter()
         self.build_callees: Counter = Counter()
         self.build_leaves: Counter = Counter()
         self.build_native: Counter = Counter()
@@ -508,6 +513,10 @@ class Profile:
             ours = [f for f in python[at:] if _is_gandalf(f.file)]
             hot = ours[-1]
             self.build_hot_lines[(hot.func, hot.file, hot.line)] += count
+            # The line of the response builder itself that the time is under,
+            # however deep in helpers it was spent.
+            site = [f for f in python[at:] if f.func in CALL_SITE_FUNCS][-1]
+            self.build_call_sites[(site.func, site.file, site.line)] += count
             if native_leaf is not None and frames[-1].file:
                 self.build_native[_native_kind(native_leaf)] += count
 
@@ -628,6 +637,17 @@ def analyze(
             "library or C is charged to the line that made it):"
         )
         for (func, file, line), count in profile.build_hot_lines.most_common(top):
+            _, ms = share_ms(count)
+            text = _source(file, line) if line else ""
+            where = f"{Path(file).name}:{line} {func}"
+            out.append(
+                f"    {count / profile.build:>6.1%} {ms}  {where:<44} {text[:70]}"
+            )
+        out.append(
+            "\n  By line of _build_response / _single_path_json (inclusive: "
+            "everything the line called):"
+        )
+        for (func, file, line), count in profile.build_call_sites.most_common(top):
             _, ms = share_ms(count)
             text = _source(file, line) if line else ""
             where = f"{Path(file).name}:{line} {func}"

@@ -1138,9 +1138,15 @@ def _single_path_json(
             # order then chain order, so that is what tells inferred edges
             # apart: the edges alone, whichever end each is at.
             sc_of = sc_of[composite_at]
-            sc_of = np.take_along_axis(
-                sc_of, np.argsort(sc_of < 0, axis=1, kind="stable"), axis=1
-            )
+            # Each row's edges moved to its front, in order, the -1s after
+            # them: a stable partition, by counting rather than sorting.
+            present = sc_of >= 0
+            packed_sc = np.full_like(sc_of, -1)
+            present_rows = np.nonzero(present)[0]
+            packed_sc[present_rows, (np.cumsum(present, axis=1) - 1)[present]] = sc_of[
+                present
+            ]
+            sc_of = packed_sc
             key = _fold_keys(
                 [base_of[composite_at]] + [sc_of[:, i] for i in range(2 * hops)]
             )
@@ -1242,12 +1248,12 @@ def _single_path_json(
             [np.tile(np.arange(width), n)] + [c[2] + width for c in child_nodes]
         )
         filing = _merge_order(node_group, node_position)
-        u_nodes, n_first, _ = _unique_first(all_nodes[filing])
+        u_nodes, n_first = _distinct_first(all_nodes[filing])
         n_first = filing[n_first]
         node_groups = node_group[n_first]
         node_positions = node_position[n_first]
     else:
-        u_nodes, n_first, _ = _unique_first(filed)
+        u_nodes, n_first = _distinct_first(filed)
         node_groups = (
             fast_groups[n_first // width] if width else np.zeros(0, dtype=np.int64)
         )
@@ -1446,6 +1452,29 @@ def _unique_first(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
     return uniques.astype(values.dtype, copy=False), positions[starts], inverse
 
 
+def _distinct_first(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``np.unique(values, return_index=True)``: :func:`_unique_first`
+    without the inverse, which costs a scatter over every value.
+
+    >>> [a.tolist() for a in _distinct_first(np.array([30, 10, 30, 20, 10]))]
+    [[10, 20, 30], [1, 3, 0]]
+    """
+    values = np.asarray(values).reshape(-1)
+    packed = _packed_sort(values)
+    if packed is None:
+        uniques, first = np.unique(values, return_index=True)
+        return uniques, first
+    ordered, positions = packed
+    starts = np.empty(len(ordered), dtype=np.bool_)
+    starts[0] = True
+    np.not_equal(ordered[1:], ordered[:-1], out=starts[1:])
+    uniques = ordered[starts]
+    low = int(values.min())
+    if low:
+        uniques += low
+    return uniques.astype(values.dtype, copy=False), positions[starts]
+
+
 def _stable_order(keys: np.ndarray) -> np.ndarray:
     """``np.argsort(keys, kind="stable")``, from :func:`_packed_sort` where
     it applies.
@@ -1520,7 +1549,7 @@ def _fold_keys(columns: list) -> np.ndarray:
         by_span = sorted(range(len(prepared)), key=lambda i: -prepared[i][2])
         for i in by_span:
             column, low, span = prepared[i]
-            if span > _RANK_TABLE_MAX or span <= len(column):
+            if span > _RANK_TABLE_MAX:
                 continue
             ranks, count = _dense_ranks(column, low, span)
             prepared[i] = [ranks, 0, max(count, 1)]
@@ -1555,7 +1584,7 @@ def _first_of_each_key(columns: list) -> np.ndarray:
     [0, 2, 3]
     """
     key = _fold_keys(columns)
-    _, first_at, _ = _unique_first(key)
+    _, first_at = _distinct_first(key)
     first: np.ndarray = np.sort(first_at)
     return first
 
