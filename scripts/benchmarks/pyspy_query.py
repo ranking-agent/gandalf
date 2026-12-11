@@ -298,6 +298,10 @@ def cmd_run(args) -> int:
     body_path.write_text(json.dumps(chosen["body"]))
 
     command = [pyspy, "record", "--format", "raw", "--rate", str(args.rate)]
+    # Follow child processes: on Windows a venv's python.exe is a launcher
+    # that runs the real interpreter as its child, and holds no Python
+    # itself ("Failed to find python version from target process").
+    command.append("--subprocesses")
     command += ["--output", str(raw_path)]
     if args.native:
         command.append("--native")
@@ -324,9 +328,15 @@ def cmd_run(args) -> int:
     completed = subprocess.run(command)
     if completed.returncode != 0 or not raw_path.exists():
         print(
-            "\npy-spy failed.  If it could not attach (permission denied), the "
-            "system forbids ptrace: run as root, or give the container the "
-            "SYS_PTRACE capability.",
+            "\npy-spy failed.  "
+            + (
+                "If it was refused access to the process, run the terminal "
+                "as Administrator."
+                if sys.platform == "win32"
+                else "If it could not attach (permission denied), the system "
+                "forbids ptrace: run as root, or give the container the "
+                "SYS_PTRACE capability."
+            ),
             file=sys.stderr,
         )
         return completed.returncode or 1
@@ -371,12 +381,16 @@ def parse_frame(text: str) -> Frame:
     Frame(func='_build_response', file='gandalf/search/lookup.py', line=2001)
     >>> parse_frame("PyDict_SetItem (libpython3.12.so.1.0)")
     Frame(func='PyDict_SetItem', file='libpython3.12.so.1.0', line=None)
+    >>> parse_frame(r"lookup (C:\\src\\gandalf\\gandalf\\search\\lookup.py:52)")
+    Frame(func='lookup', file='C:/src/gandalf/gandalf/search/lookup.py', line=52)
     """
     match = _FRAME.match(text)
     if match is None:
         return Frame(text, "", None)
     line = match.group("line")
-    return Frame(match.group("func"), match.group("file"), int(line) if line else None)
+    # Paths with forward slashes, whatever the recording's platform
+    file = match.group("file").replace("\\", "/")
+    return Frame(match.group("func"), file, int(line) if line else None)
 
 
 def read_samples(path: Path) -> Iterable[tuple[list[Frame], int]]:
