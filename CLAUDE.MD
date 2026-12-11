@@ -209,7 +209,10 @@ Keep it that way:
   int64 and sort those, giving exactly numpy's answer
   (`tests/test_packed_sort.py`), and fall back to numpy where the values
   will not pack.  `_fold_keys` renumbers wide columns through a table
-  (`_dense_ranks`) before it would ever sort to renumber.  Don't sort just
+  (`_dense_ranks`) before it would ever sort to renumber; values with a
+  narrow range (pool indices) are numbered the same way (`_dense_unique`).
+  Where a first appearance is wanted only for its (group, position), sort
+  the value with its rank (`_lowest_rank_of_each`), not twice.  Don't sort just
   to look something up per occurrence: a gather (`store.lengths(eidx)`) is
   cheaper than finding the distinct values first.
 - **Subclass expansion walks every superclass together**, a level at a time

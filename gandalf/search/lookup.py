@@ -701,14 +701,28 @@ def _content_key_ids(graph, fwd_eidx: np.ndarray, lightweight: bool) -> np.ndarr
     by_pair: dict[int, tuple[int, int]] = cache[0]
     key_ids: dict[tuple, int] = cache[1]
     quals, sources = graph.edge_properties.pool_index_arrays(fwd_eidx)
-    # The pairs numbered densely for sorting, (quals << 32) | sources to
-    # remember: the same order either way.
+    # The distinct (qualifiers, sources) pairs, ascending, numbered densely
+    # through tables where the pools allow, with no sort; remembered as
+    # (quals << 32) | sources.  A pair's key is the same whichever of its
+    # edges it is read from, so any edge of the pair stands for it.
     span = int(sources.max(initial=0)) + 1
-    _, first, inverse = _unique_first(quals * span + sources)
-    pairs = (quals[first] << 32) | sources[first]
+    dense_quals = _dense_unique(quals)
+    dense = None
+    if dense_quals is not None:
+        qual_values, qual_ranks = dense_quals
+        dense = _dense_unique(qual_ranks * span + sources)
+    if dense is not None:
+        codes, inverse = dense
+        rep_edge = np.empty(len(codes), dtype=fwd_eidx.dtype)
+        rep_edge[inverse] = fwd_eidx
+        pairs = (qual_values[codes // span] << 32) | (codes % span)
+    else:
+        _, first, inverse = _unique_first(quals * span + sources)
+        rep_edge = fwd_eidx[first]
+        pairs = (quals[first] << 32) | sources[first]
     which = 1 if lightweight else 0
     ids = np.empty(len(pairs), dtype=np.int64)
-    for i, (pair, rep) in enumerate(zip(pairs.tolist(), fwd_eidx[first].tolist())):
+    for i, (pair, rep) in enumerate(zip(pairs.tolist(), rep_edge.tolist())):
         known = by_pair.get(pair)
         if known is None:
             key = _edge_content_key(graph, rep)
@@ -1247,11 +1261,12 @@ def _single_path_json(
         node_position = np.concatenate(
             [np.tile(np.arange(width), n)] + [c[2] + width for c in child_nodes]
         )
-        filing = _merge_order(node_group, node_position)
-        u_nodes, n_first = _distinct_first(all_nodes[filing])
-        n_first = filing[n_first]
-        node_groups = node_group[n_first]
-        node_positions = node_position[n_first]
+        # Each distinct node and where it is first filed, from one sort: the
+        # rank of its first filing says both its group and its position.
+        rank, span = _filing_rank(node_group, node_position)
+        u_nodes, lowest = _lowest_rank_of_each(all_nodes, rank)
+        node_groups = lowest // span
+        node_positions = lowest % span
     else:
         u_nodes, n_first = _distinct_first(filed)
         node_groups = (
@@ -1510,6 +1525,85 @@ def _dense_ranks(column: np.ndarray, low: int, span: int) -> tuple[np.ndarray, i
     return ranks, int(rank[-1])
 
 
+def _dense_unique(values: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """``np.unique(values, return_inverse=True)`` from a table over the
+    values' range, with no sort; None if the range is too wide for one.
+
+    >>> [a.tolist() for a in _dense_unique(np.array([40, 10, 40, 30]))]
+    [[10, 30, 40], [2, 0, 2, 1]]
+    """
+    if len(values) == 0 or values.dtype.kind not in "iu":
+        return None
+    low = int(values.min())
+    span = int(values.max()) - low + 1
+    if span > _RANK_TABLE_MAX:
+        return None
+    offset = values - low if low else values
+    present = np.zeros(span, dtype=np.bool_)
+    present[offset] = True
+    rank = np.cumsum(present, dtype=np.int64) - 1
+    uniques: np.ndarray = np.flatnonzero(present) + low
+    inverse: np.ndarray = rank[offset]
+    return uniques, inverse
+
+
+def _lowest_rank_of_each(
+    values: np.ndarray, rank: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The distinct *values* ascending, and the lowest *rank* (non-negative)
+    each comes with.
+
+    Where a value and a rank fit side by side in one int64, the pairs are
+    packed and sorted once: each value's run then starts at its lowest rank.
+    That is what sorting by rank and then finding where each value first
+    appears gives -- two sorts -- when the rank says everything wanted of
+    that first appearance.
+
+    >>> values = np.array([7, 3, 7, 3, 9])
+    >>> rank = np.array([5, 9, 1, 2, 0])
+    >>> [a.tolist() for a in _lowest_rank_of_each(values, rank)]
+    [[3, 7, 9], [2, 1, 0]]
+    >>> big = np.array([2**60, 1, 2**60])
+    >>> [a.tolist() for a in _lowest_rank_of_each(big, np.array([4, 6, 2]))]
+    [[1, 1152921504606846976], [6, 2]]
+    """
+    values = np.asarray(values).reshape(-1)
+    rank = np.asarray(rank, dtype=np.int64).reshape(-1)
+    if len(values) and values.dtype.kind in "iu":
+        low = int(values.min())
+        span = int(values.max()) - low + 1
+        shift = max(int(rank.max()).bit_length(), 1)
+        if span < 1 << (63 - shift):
+            packed = values.astype(np.int64)
+            if low:
+                packed -= low
+            packed <<= shift
+            packed |= rank
+            packed.sort()
+            ordered = packed >> shift
+            starts = np.empty(len(ordered), dtype=np.bool_)
+            starts[0] = True
+            np.not_equal(ordered[1:], ordered[:-1], out=starts[1:])
+            lowest = packed[starts] & ((1 << shift) - 1)
+            uniques = ordered[starts]
+            if low:
+                uniques += low
+            return uniques.astype(values.dtype, copy=False), lowest
+    order = _stable_order(rank)
+    uniques, first = _distinct_first(values[order])
+    return uniques, rank[order[first]]
+
+
+def _filing_rank(group: np.ndarray, position: np.ndarray) -> tuple[np.ndarray, int]:
+    """One integer per entry, ordered as (*group*, *position*) are: the key
+    :func:`_merge_order` sorts by; and the span of the positions, which
+    turns a rank back into its group (``rank // span``) and position
+    (``rank % span``)."""
+    span = int(position.max(initial=0)) + 1
+    rank: np.ndarray = group.astype(np.int64) * span + position
+    return rank, span
+
+
 def _fold_keys(columns: list) -> np.ndarray:
     """One int64 per row of *columns* (integer arrays, read side by side as
     rows), equal exactly where the rows are, and ordered as the rows are,
@@ -1585,7 +1679,10 @@ def _first_of_each_key(columns: list) -> np.ndarray:
     """
     key = _fold_keys(columns)
     _, first_at = _distinct_first(key)
-    first: np.ndarray = np.sort(first_at)
+    # Ascending without a sort: mark them, then read the marks in order.
+    is_first = np.zeros(len(key), dtype=np.bool_)
+    is_first[first_at] = True
+    first: np.ndarray = np.flatnonzero(is_first)
     return first
 
 
@@ -1597,8 +1694,7 @@ def _merge_order(major: np.ndarray, minor: np.ndarray) -> np.ndarray:
     >>> _merge_order(np.array([0, 2, 0, 1]), np.array([4, 0, 1, 9])).tolist()
     [2, 0, 3, 1]
     """
-    span = int(minor.max(initial=0)) + 1
-    return _stable_order(major.astype(np.int64) * span + minor)
+    return _stable_order(_filing_rank(major, minor)[0])
 
 
 def _file_in_first_seen_order(

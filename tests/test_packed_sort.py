@@ -5,9 +5,11 @@ import numpy as np
 import pytest
 
 from gandalf.search.lookup import (
+    _dense_unique,
     _distinct_first,
     _first_of_each_key,
     _fold_keys,
+    _lowest_rank_of_each,
     _stable_order,
     _unique_first,
 )
@@ -86,3 +88,37 @@ def test_fold_keys_orders_rows_lexicographically(seed):
     for i, row in enumerate(rows):
         seen.setdefault(row, i)
     assert first.tolist() == sorted(seen.values())
+
+
+@pytest.mark.parametrize("values", list(_cases()), ids=lambda v: f"{v.dtype}x{len(v)}")
+def test_dense_unique_matches_np_unique(values):
+    got = _dense_unique(values)
+    if got is None:  # too wide for a table, or empty: the caller sorts
+        assert len(values) == 0 or values.dtype.kind == "f" or np.ptp(values) > 2**22
+        return
+    uniques, inverse = np.unique(values, return_inverse=True)
+    np.testing.assert_array_equal(got[0], uniques)
+    np.testing.assert_array_equal(got[1], inverse.reshape(-1))
+
+
+def _lowest_rank_reference(values, rank):
+    """Sort by rank stably, then find each value's first appearance: the two
+    sorts it replaces."""
+    order = np.argsort(rank, kind="stable")
+    uniques, first = np.unique(values[order], return_index=True)
+    return uniques, rank[order[first]]
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("wide", [False, True])
+def test_lowest_rank_of_each_matches_two_sorts(seed, wide):
+    rng = np.random.default_rng(seed)
+    n = 5000
+    # Wide values leave no room for the rank beside them: the fallback.
+    values = rng.integers(0, 300, n) * (2**55 if wide else 90_000)
+    # Few distinct ranks, so ties are common
+    rank = rng.integers(0, 40, n) * 1000 + rng.integers(0, 3, n)
+    expected = _lowest_rank_reference(values, rank)
+    got = _lowest_rank_of_each(values, rank)
+    for e, g in zip(expected, got):
+        np.testing.assert_array_equal(g, e)
