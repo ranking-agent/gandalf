@@ -201,6 +201,17 @@ Keep it that way:
   boolean table over the graph's nodes (`_member_table`,
   `lookup._distinct_sorted`) or a search of keys sorted once (`_in_sorted`)
   is milliseconds.
+- **Response building sorts with `np.sort`, not a stable argsort.**
+  `np.unique(..., return_index/return_inverse)` and
+  `np.argsort(kind="stable")` run a stable argsort, several times slower
+  than `np.sort` of integers.  In `lookup.py` use `_unique_first` and
+  `_stable_order` instead: they pack each value and its position into one
+  int64 and sort those, giving exactly numpy's answer
+  (`tests/test_packed_sort.py`), and fall back to numpy where the values
+  will not pack.  `_fold_keys` renumbers wide columns through a table
+  (`_dense_ranks`) before it would ever sort to renumber.  Don't sort just
+  to look something up per occurrence: a gather (`store.lengths(eidx)`) is
+  cheaper than finding the distinct values first.
 - **Subclass expansion walks every superclass together**, a level at a time
   (`query_subclass_edge`), not one `edges_of` call per node.  Within a level
   children come in the order their parents were reached.
