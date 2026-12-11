@@ -5,6 +5,7 @@
 | `bench_lookup.py` | `lookup()` in-process: per-query wall time, per-stage breakdown, peak allocation, and a results fingerprint. Use this to track the effect of a code change. |
 | `fast_path_ab.py` | Whether `_build_response`'s single-path fast path leaves a response byte-identical (including key order) on a given graph and query set, how many results take it, and how much faster it builds them. |
 | `lookup_breakdown.py` | Where one lookup's time and memory go: pipeline stages, then `_build_response` statement by statement, serialization, garbage collection, and the size of each part of the response. Use this to decide what to optimize next. |
+| `pyspy_query.py` | One query sampled by py-spy, run exactly as the server runs it (prepare, `run_query`, `orjson` serialize, free): each phase's share, and inside `_build_response` the functions and gandalf source lines the time goes to. Unlike cProfile it does not slow Python code relative to C. Also analyzes a recording of a live server. |
 | `edge_id_memory.py` | What holding every edge's ID costs in memory (private per worker vs shared page cache) and in batch-lookup time, for the edge-ID store against LMDB, a RAM copy, and a Python list. Reads the IDs of a built graph, or makes them up. |
 | `graph_footprint.py` | What every file of a built graph holds and what it could shrink to: each array's value range and narrowest dtype, how sparse a float column is, record lengths and repeats in the ID and name blobs, and how much each compressed record store (edge attributes, node properties) holds and saves. |
 | `generate_queries.py` | Builds a query set for any graph, spread across result-size tiers from under 100 results to over a million. |
@@ -216,3 +217,61 @@ with `--only` on one query at a time.
 Each query runs `--warmup` (default 1) + `--repeat` (default 1) untimed
 lookups, one timed lookup, and the analysis passes: about three times as
 long as one lookup, plus the tracemalloc run if asked for.
+
+## Sampling a query with `pyspy_query.py`
+
+```bash
+pip install py-spy
+
+python scripts/benchmarks/pyspy_query.py run \
+    --graph /data/graph_mmap --queries big_queries.json \
+    --query xl_3hop_pathfinder_exact_3 --repeat 5
+
+# Without a real graph (the medium graph's big queries pass the server's
+# path cap only with --path-cap raised)
+python scripts/benchmarks/pyspy_query.py run --synthetic medium \
+    --query 2hop_chem_gene_disease --path-cap 5000000
+```
+
+The query runs in a child process under `py-spy record`: the graph loads
+and `--warmup` runs go unsampled, then `--repeat` sampled runs each go
+through `server._prepare_query`, `execute.run_query` (`lookup`,
+annotators, `to_fragments`), `execute.serialize_response` and the freeing
+of the response, under one GC pause, as the server does them.  py-spy
+reads the process from outside, so the Python loop runs at full speed and
+its share against `orjson` and numpy is the real one, where cProfile and
+`lookup_breakdown.py`'s timers add cost to Python code only.
+
+The report gives:
+
+* **Wall clock**: `run_query`, serialization (and its MB/s), freeing the
+  response, the response's size and per-result cost, and `orjson.loads`
+  of the same bytes -- the time C code takes to create every object of a
+  response this size, with no Python loop, as a yardstick for how much of
+  the build is the sheer size of the response.
+* **Phases**: lookup (traversal, reconstruct, the rest), `build_response`,
+  `to_fragments`, annotators, serialization, freeing the dict.
+* **Inside `_build_response`**: by the function it called, by innermost
+  Python function, and by the hottest lines of gandalf code, a call into
+  numpy, the standard library or C charged to the gandalf line that made it.
+* With `--native`, native frames by kind (numpy, orjson, zstd, memory
+  allocation, dict/list/str building, the interpreter).  This needs a
+  Python with symbols; frames of a stripped one show as unresolved
+  addresses in it.
+
+The recording is kept as `bench_results/pyspy/<query>.txt` (collapsed
+stacks): open it at <https://www.speedscope.app> for a flame graph.
+
+A live server or queue worker can be recorded too, and the file analyzed
+the same way.  Samples count when `run_query`, `execute_to_bytes` or
+`serialize_response` is on the stack (`--anchor` to change):
+
+```bash
+py-spy record --pid <PID> --format raw --duration 60 -o live.txt
+python scripts/benchmarks/pyspy_query.py analyze live.txt
+```
+
+py-spy needs ptrace.  `run` traces its own child, which most systems
+allow; attaching to a running process in a container needs the
+`SYS_PTRACE` capability (`--cap-add SYS_PTRACE`, or the pod's
+`securityContext`) or root.
