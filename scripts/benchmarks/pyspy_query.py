@@ -291,10 +291,11 @@ def cmd_run(args) -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = out_dir / _safe_name(chosen["name"])
-    body_path = stem.with_suffix(".body.json")
-    raw_path = stem.with_suffix(".txt")
-    timings_path = stem.with_suffix(".timings.json")
+    # Not Path.with_suffix: a name like "queries.json#2" has a dot of its own.
+    stem = _safe_name(chosen["name"])
+    body_path = out_dir / f"{stem}.body.json"
+    raw_path = out_dir / f"{stem}.txt"
+    timings_path = out_dir / f"{stem}.timings.json"
     body_path.write_text(json.dumps(chosen["body"]))
 
     command = [pyspy, "record", "--format", "raw", "--rate", str(args.rate)]
@@ -655,7 +656,11 @@ def analyze(
 
 def cmd_analyze(args) -> int:
     raw = Path(args.raw)
-    timings = Path(args.timings) if args.timings else raw.with_suffix(".timings.json")
+    timings = (
+        Path(args.timings)
+        if args.timings
+        else raw.with_name(raw.name.removesuffix(".txt") + ".timings.json")
+    )
     print(
         analyze(
             raw,
