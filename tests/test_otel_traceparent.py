@@ -209,6 +209,35 @@ def test_query_records_pk_baggage_on_span(otel_server):
 
 
 @pytest.mark.parametrize(
+    ("method", "path", "traced"),
+    [
+        ("GET", "/health", False),
+        ("HEAD", "/health", False),
+        ("GET", "/ready", False),
+        ("GET", "/metadata", False),
+        ("HEAD", "/", False),
+        ("GET", "/", False),  # and the /docs it redirects to
+        ("GET", "/meta_knowledge_graph", True),
+        ("GET", "/node_degree/CHEBI:0", True),
+    ],
+)
+def test_probe_endpoints_make_no_spans(otel_server, method, path, traced):
+    """Probes, ``/metadata`` and the bare root are not traced; the API proper is."""
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    gandalf.otel._provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    client = TestClient(otel_server.APP, raise_server_exceptions=False)
+    client.request(method, path)
+
+    assert bool(exporter.get_finished_spans()) is traced
+
+
+@pytest.mark.parametrize(
     "headers",
     [
         {},  # no baggage header at all
