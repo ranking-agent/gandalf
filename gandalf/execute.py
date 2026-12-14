@@ -30,6 +30,7 @@ from gandalf.config import settings
 from gandalf.memory import rss_anon_kb
 from gandalf.search.gc_utils import gc_disabled
 from gandalf.trapi import (
+    SCHEMA_VERSION,
     Deadline,
     add_submitter_aggregator,
     finalize_response,
@@ -178,7 +179,11 @@ def run_query(
     # Rehydration: skip lookup entirely, only enrich the supplied knowledge graph.
     if params.get("rehydrate") is not None:
         enrich_knowledge_graph(raw, graph)
-        rehydrated = finalize_response({"message": raw["message"]}, raw, graph=graph)
+        rehydrated = finalize_response(
+            {"message": raw["message"], "schema_version": SCHEMA_VERSION},
+            raw,
+            graph=graph,
+        )
         add_submitter_aggregator(rehydrated, raw)
         return rehydrated
 

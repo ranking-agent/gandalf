@@ -26,7 +26,7 @@ from translator_tom import MetaKnowledgeGraph, Response
 
 from gandalf.enrichment import enrich_knowledge_graph
 from gandalf.search import lookup
-from gandalf.trapi import Deadline
+from gandalf.trapi import SCHEMA_VERSION, Deadline
 from tests.search_fixtures import graph  # noqa: F401
 
 METFORMIN = "CHEBI:6801"
@@ -168,7 +168,8 @@ class TestResponsesAreValidTRAPI:
                     },
                 },
                 "results": [],
-            }
+            },
+            "schema_version": SCHEMA_VERSION,
         }
         enrich_knowledge_graph(message, graph)
         assert_valid_trapi(message)
