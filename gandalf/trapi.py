@@ -878,7 +878,11 @@ def timeout_response(
         f"Query exceeded the requested timeout of {deadline.budget}s "
         f"after {deadline.elapsed:.1f}s."
     )
-    response: ResponseDict = {"message": _empty_message(query), "logs": logs}
+    response: ResponseDict = {
+        "message": _empty_message(query),
+        "logs": logs,
+        "schema_version": SCHEMA_VERSION,
+    }
     return finalize_response(
         response, query, status="Timeout", description=description, graph=graph
     )
@@ -905,7 +909,11 @@ def too_large_response(
     Returns:
         A complete TRAPI Response with ``status`` of ``QueryTooLarge``.
     """
-    response: ResponseDict = {"message": _empty_message(query), "logs": logs}
+    response: ResponseDict = {
+        "message": _empty_message(query),
+        "logs": logs,
+        "schema_version": SCHEMA_VERSION,
+    }
     return finalize_response(
         response, query, status="QueryTooLarge", description=description, graph=graph
     )
@@ -939,7 +947,11 @@ def error_response(
         "level": "ERROR",
         "message": description,
     }
-    response: ResponseDict = {"message": _empty_message(query), "logs": [log]}
+    response: ResponseDict = {
+        "message": _empty_message(query),
+        "logs": [log],
+        "schema_version": SCHEMA_VERSION,
+    }
     return finalize_response(
         response, query, status="Error", description=description, graph=graph
     )

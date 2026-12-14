@@ -102,6 +102,7 @@ from gandalf.request_validation import (
 from gandalf.search.edge_constraints import ConstraintError, EdgeConstraints
 from gandalf.search.gc_utils import gc_disabled
 from gandalf.trapi import (
+    SCHEMA_VERSION,
     Deadline,
     TimeoutNotSatisfiable,
     finalize_response,
@@ -1114,7 +1115,11 @@ def async_query(
         if int(max_results) < len(results):
             raw["message"]["results"] = results[: int(max_results)]
         return _trapi_response(
-            finalize_response({"message": raw["message"]}, raw, graph=GRAPH)
+            finalize_response(
+                {"message": raw["message"], "schema_version": SCHEMA_VERSION},
+                raw,
+                graph=GRAPH,
+            )
         )
     if workflow_dicts[0].get("id") != "lookup":
         raise HTTPException(400, "operations must have id 'lookup'")

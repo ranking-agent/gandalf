@@ -519,7 +519,10 @@ class TestResponseModels:
         assert r.node_count == 1000
 
     def test_trapi_response(self):
-        r = TRAPIResponse(message={"query_graph": {"nodes": {"n0": {}}}, "results": []})
+        r = TRAPIResponse(
+            message={"query_graph": {"nodes": {"n0": {}}}, "results": []},
+            schema_version="2.0.0",
+        )
         assert r.message.query_graph is not None
         assert r.message.results == []
 
