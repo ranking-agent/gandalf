@@ -78,6 +78,22 @@ if not MOCK:
     BMT = make_toolkit()
     print("Graph and Biolink toolkit loaded.", file=sys.stderr)
 
+# Mithrandir v2 (guided exploration, /v2). In mock mode it runs against a small
+# synthetic graph built at startup, so the real scoring code is exercised.
+from guided import SORT_KEYS, GuidedExplorer, search_local  # noqa: E402
+
+if MOCK:
+    from mock_graph import build_mock_graph
+
+    print("Building the synthetic mock graph for /v2 ...", file=sys.stderr)
+    V2_GRAPH = build_mock_graph()
+else:
+    V2_GRAPH = GRAPH
+EXPLORER = GuidedExplorer(V2_GRAPH, BMT)
+_guided_cache = {}
+_guided_lock = Lock()
+_categories_cache = []
+
 if FORCE_IPV4:
     _orig_getaddrinfo = socket.getaddrinfo
 
@@ -93,6 +109,10 @@ STATIC = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/v2": ("v2/index.html", "text/html; charset=utf-8"),
+    "/v2/": ("v2/index.html", "text/html; charset=utf-8"),
+    "/v2/app.js": ("v2/app.js", "application/javascript; charset=utf-8"),
+    "/v2/style.css": ("v2/style.css", "text/css; charset=utf-8"),
 }
 
 # ---------------------------------------------------------------------------
@@ -500,6 +520,42 @@ def degrees(curies):
 
 
 # ---------------------------------------------------------------------------
+# Mithrandir v2: guided exploration
+# ---------------------------------------------------------------------------
+def guided_expand(curie, target, origin=None, include=(), top=60, sort="guided"):
+    """Score a node's neighbourhood toward a target category; cached."""
+    key = (curie, target, origin or curie, tuple(sorted(include)), top, sort)
+    with _guided_lock:
+        if key in _guided_cache:
+            return _guided_cache[key]
+    result = EXPLORER.expand(
+        curie, target, origin=origin, top=top, include=include, sort=sort
+    )
+    with _guided_lock:
+        if len(_guided_cache) > 256:
+            _guided_cache.clear()
+        _guided_cache[key] = result
+    return result
+
+
+def guided_categories():
+    if not _categories_cache:
+        _categories_cache.extend(EXPLORER.category_counts())
+    return _categories_cache
+
+
+def guided_search(q):
+    """Name search, each hit marked with whether the graph holds it."""
+    if MOCK:
+        return search_local(V2_GRAPH, q)
+    results = search_names(q, limit=15)
+    for r in results:
+        r["in_graph"] = V2_GRAPH.get_node_idx(r["curie"]) is not None
+    results.sort(key=lambda r: not r["in_graph"])
+    return results
+
+
+# ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
@@ -552,6 +608,45 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(expand(curie))
             except Exception as e:  # noqa: BLE001
                 self._send_json({"error": str(e)}, 502)
+            return
+
+        if route == "/api/v2/expand":
+            qs = urllib.parse.parse_qs(parsed.query)
+            curie = (qs.get("curie") or [""])[0].strip()
+            target = (qs.get("target") or [""])[0].strip()
+            origin = (qs.get("origin") or [""])[0].strip() or None
+            include = [c for c in (qs.get("include") or [""])[0].split(",") if c]
+            try:
+                top = max(1, min(int((qs.get("top") or ["60"])[0]), 500))
+            except ValueError:
+                top = 60
+            sort = (qs.get("sort") or ["guided"])[0]
+            if not curie or not target:
+                self._send_json({"error": "need 'curie' and 'target'"}, 400)
+                return
+            if sort not in SORT_KEYS:
+                self._send_json({"error": f"sort must be one of {SORT_KEYS}"}, 400)
+                return
+            try:
+                self._send_json(
+                    guided_expand(curie, target, origin, include, top, sort)
+                )
+            except KeyError as e:
+                self._send_json({"error": str(e).strip("'\"")}, 404)
+            except Exception as e:  # noqa: BLE001
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if route == "/api/v2/categories":
+            self._send_json({"categories": guided_categories(), "mock": MOCK})
+            return
+
+        if route == "/api/v2/search":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                self._send_json({"results": guided_search((qs.get("q") or [""])[0])})
+            except Exception as e:  # noqa: BLE001
+                self._send_json({"error": str(e), "results": []}, 502)
             return
 
         if route == "/api/config":

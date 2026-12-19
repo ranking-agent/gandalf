@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mithrandir · guided — walk the graph toward a target</title>
+  <link rel="stylesheet" href="/v2/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark"><span class="lit">◈</span> MITHRANDIR</span>
+        <span class="sub">guided</span>
+      </div>
+      <div class="query">
+        <span class="q-word">From</span>
+        <button class="q-chip" id="startChip" title="Choose a new start node">choose a start node</button>
+        <span class="q-word">find</span>
+        <select class="q-select" id="targetSelect" title="Target category"></select>
+      </div>
+      <span class="spacer"></span>
+      <span class="mock-badge" id="mockBadge" hidden>MOCK GRAPH</span>
+      <button class="btn-ghost" id="answersBtn">★ Answers <span id="answerCount">0</span></button>
+    </header>
+
+    <nav class="pathbar" id="pathbar" aria-label="Path"></nav>
+
+    <main class="main">
+      <section class="canvas-wrap" id="canvasWrap">
+        <svg id="graph" role="img" aria-label="Neighbourhood graph"></svg>
+        <div class="legend" id="legend"></div>
+        <div class="tooltip" id="tooltip" hidden></div>
+        <div class="loading" id="loading" hidden><span class="spin"></span> scoring neighbours…</div>
+      </section>
+
+      <aside class="panel" id="panel">
+        <div class="summary" id="summary"></div>
+        <div class="controls">
+          <label class="ctl">Rank by
+            <select id="sortSelect">
+              <option value="guided">Guided (leads to target)</option>
+              <option value="focus">Focus (share of links to target)</option>
+              <option value="reach_novel">New targets reached</option>
+              <option value="reach">Targets reached</option>
+              <option value="link">Specific strong link</option>
+              <option value="strength">Link strength</option>
+              <option value="degree_asc">Degree, low first</option>
+              <option value="degree_desc">Degree, high first</option>
+            </select>
+          </label>
+          <label class="ctl check"><input type="checkbox" id="hideKnown" /> hide known answers</label>
+        </div>
+        <div class="clusters" id="clusters"></div>
+        <div class="preds" id="preds"></div>
+        <div class="detail" id="detail" hidden></div>
+        <div class="list-head" id="listHead"></div>
+        <ol class="nodelist" id="nodelist"></ol>
+      </aside>
+    </main>
+  </div>
+
+  <!-- start overlay -->
+  <div class="overlay" id="overlay">
+    <div class="start-card">
+      <h1>Walk the graph <span class="lit">toward a target</span></h1>
+      <p class="lede">
+        Choose where to start and what kind of thing you're looking for. At every hop the
+        neighbours are grouped by type and ranked by how well they lead to your target, so
+        you can build the path yourself, one hop at a time, for as long as you like.
+      </p>
+      <div class="field-label">Start node</div>
+      <div class="search-wrap">
+        <input class="text-input" id="searchInput" placeholder="Search by name, or paste a CURIE"
+               autocomplete="off" spellcheck="false" />
+        <div class="ac-list" id="acList" hidden></div>
+      </div>
+      <div class="field-label">Looking for</div>
+      <select class="text-input" id="overlayTarget"></select>
+      <div class="err" id="startErr"></div>
+      <div class="start-actions">
+        <button class="btn-primary" id="startGo" disabled>Start exploring →</button>
+        <button class="btn-ghost" id="startCancel" hidden>Cancel</button>
+      </div>
+      <p class="note" id="startNote"></p>
+    </div>
+  </div>
+
+  <!-- answers drawer -->
+  <div class="drawer" id="drawer" hidden>
+    <div class="drawer-head">
+      <h2>★ Answers</h2>
+      <span class="spacer"></span>
+      <button class="btn-ghost" id="exportBtn">Export JSON</button>
+      <button class="btn-ghost" id="drawerClose">Close</button>
+    </div>
+    <ol class="answers" id="answers"></ol>
+  </div>
+
+  <script src="/v2/app.js"></script>
+</body>
+</html>
