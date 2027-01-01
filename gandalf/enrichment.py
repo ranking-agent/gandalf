@@ -12,6 +12,7 @@ cold-path attribute store.
 
 from __future__ import annotations
 
+import numpy as np
 import orjson
 
 from translator_tom.model_dicts import EdgeDict, NodeDict, QueryDict, ResponseDict
@@ -203,11 +204,13 @@ def _find_fwd_edge_idx(
 ) -> int | None:
     """Return the forward-CSR position for an edge, or *None*.
 
-    Scans the forward adjacency list of *subj_idx* for entries that point
-    to *obj_idx* with the matching predicate.  When multiple parallel edges
-    exist (same subject/predicate/object but different qualifiers or
-    sources), we disambiguate using the qualifier and source data already
-    present on *edge*.
+    Binary-searches the forward adjacency list of *subj_idx*, which every
+    builder sorts by (object, predicate), for the run of entries that point
+    to *obj_idx* with the matching predicate: a hub has too many edges to
+    walk once per edge looked up.  When multiple parallel edges exist (same
+    subject/predicate/object but different qualifiers or sources), we
+    disambiguate using the qualifier and source data already present on
+    *edge*.
     """
     pred_idx = graph.predicate_to_idx.get(predicate)
     if pred_idx is None:
@@ -216,13 +219,9 @@ def _find_fwd_edge_idx(
     start = int(graph.fwd_offsets[subj_idx])
     end = int(graph.fwd_offsets[subj_idx + 1])
 
-    candidates: list[int] = []
-    for pos in range(start, end):
-        if (
-            int(graph.fwd_targets[pos]) == obj_idx
-            and int(graph.fwd_predicates[pos]) == pred_idx
-        ):
-            candidates.append(pos)
+    lo, hi = _equal_run(graph.fwd_targets, obj_idx, start, end)
+    lo, hi = _equal_run(graph.fwd_predicates, pred_idx, lo, hi)
+    candidates = range(lo, hi)
 
     if not candidates:
         return None
@@ -253,6 +252,17 @@ def _find_fwd_edge_idx(
 
     # Fall back to the first candidate
     return candidates[0]
+
+
+def _equal_run(values: np.ndarray, value: int, lo: int, hi: int) -> tuple[int, int]:
+    """Return the bounds of the run equal to *value* in sorted ``values[lo:hi]``."""
+    window = values[lo:hi]
+    # In the array's own dtype: given a plain int, NumPy copies the whole
+    # window to int64 first, which is linear in the degree again.
+    key = values.dtype.type(value)
+    left = int(window.searchsorted(key, side="left"))
+    right = int(window.searchsorted(key, side="right"))
+    return lo + left, lo + right
 
 
 def _normalize_quals(quals: list) -> frozenset:

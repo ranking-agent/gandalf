@@ -283,18 +283,15 @@ def _socket_timeout(client: redis.Redis | redis.asyncio.Redis) -> Optional[float
     class's default, which is 5s since redis-py 8 and none before it.
     """
     pool = client.connection_pool
-    timeout: Optional[float]
     if "socket_timeout" in pool.connection_kwargs:
-        timeout = pool.connection_kwargs["socket_timeout"]
-        return timeout
+        return cast(Optional[float], pool.connection_kwargs["socket_timeout"])
     for cls in pool.connection_class.__mro__:
         init = vars(cls).get("__init__")
         param = (
             inspect.signature(init).parameters.get("socket_timeout") if init else None
         )
         if param is not None:
-            timeout = param.default
-            return timeout
+            return cast(Optional[float], param.default)
     return None
 
 

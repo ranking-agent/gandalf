@@ -9,6 +9,8 @@ column (``gandalf.attribute_columns``) where it has one, else with one
 batched node-store read.
 """
 
+from typing import cast
+
 import numpy as np
 
 from gandalf.search.node_filters import register_node_filter
@@ -52,11 +54,10 @@ class _MinInformationContent:
             else None
         )
         if column is not None:
-            passes: np.ndarray
             passes, fallback = column.at_least(node_idxes, self.threshold)
             for i in np.flatnonzero(fallback).tolist():
                 passes[i] = self(graph, int(node_idxes[i]))
-            return passes
+            return cast(np.ndarray, passes)
         nodes = node_idxes.tolist()
         props = graph.get_all_node_properties_batch(nodes)
         return np.fromiter(

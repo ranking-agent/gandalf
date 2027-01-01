@@ -597,7 +597,7 @@ def _edge_arrays(edge_matches: EdgeMatches, get_pred_idx) -> _EdgeArrays:
 
 def _pair_keys(subj: np.ndarray, obj: np.ndarray) -> np.ndarray:
     """Pack (subject, object) node index pairs into single int64 join keys."""
-    return (subj.astype(np.int64) << 32) | obj.astype(np.int64)
+    return cast(np.ndarray, (subj.astype(np.int64) << 32) | obj.astype(np.int64))
 
 
 def _join(
