@@ -2,9 +2,11 @@
 
 import os
 
+import numpy as np
 import pytest
 
-from gandalf.enrichment import enrich_knowledge_graph
+from gandalf.enrichment import _find_fwd_edge_idx, enrich_knowledge_graph
+from gandalf.graph import CSRGraph
 from gandalf.loader import build_graph_from_jsonl
 from gandalf.search import lookup
 
@@ -328,6 +330,64 @@ class TestEnrichEdgesWithQualifiers:
         for edge_id, edge in expected.items():
             for key in ("qualifiers", "sources", "attributes"):
                 assert edges[edge_id][key] == edge[key], (edge_id, key)
+
+
+class TestFindFwdEdgeIdx:
+    """Edges are located by binary search within the subject's sorted edges."""
+
+    @staticmethod
+    def _candidates(graph, subj, obj, pred):
+        """Every matching position, by walking the subject's edges."""
+        return [
+            pos
+            for pos in range(
+                int(graph.fwd_offsets[subj]), int(graph.fwd_offsets[subj + 1])
+            )
+            if graph.fwd_targets[pos] == obj and graph.fwd_predicates[pos] == pred
+        ]
+
+    def _assert_matches_scan(self, graph):
+        for subj in range(graph.num_nodes):
+            for obj in range(graph.num_nodes):
+                for predicate, pred in graph.predicate_to_idx.items():
+                    candidates = self._candidates(graph, subj, obj, pred)
+                    # With nothing to tell parallel edges apart: the first.
+                    expected = candidates[0] if candidates else None
+                    found = _find_fwd_edge_idx(graph, subj, obj, predicate, {})
+                    assert found == expected, (subj, obj, predicate)
+                    # Each edge's own properties pick the first that has them.
+                    props = graph.edge_properties
+                    for pos in candidates:
+                        edge = {
+                            "qualifiers": props.get_qualifiers(pos),
+                            "sources": props.get_sources(pos),
+                        }
+                        expected = next(
+                            p
+                            for p in candidates
+                            if props.get_qualifiers(p) == edge["qualifiers"]
+                            and props.get_sources(p) == edge["sources"]
+                        )
+                        found = _find_fwd_edge_idx(graph, subj, obj, predicate, edge)
+                        assert found == expected, (subj, obj, predicate, pos)
+
+    def test_matches_scan(self, graph):
+        self._assert_matches_scan(graph)
+
+    def test_matches_scan_on_a_saved_graph(self, graph, tmp_path):
+        graph.save_mmap(tmp_path / "graph")
+        self._assert_matches_scan(CSRGraph.load_mmap(tmp_path / "graph"))
+
+    def test_adjacency_is_sorted_by_object_then_predicate(self, graph):
+        """What the binary search relies on."""
+        for node in range(graph.num_nodes):
+            span = slice(int(graph.fwd_offsets[node]), int(graph.fwd_offsets[node + 1]))
+            targets, predicates = graph.fwd_targets[span], graph.fwd_predicates[span]
+            order = np.lexsort((predicates, targets))
+            np.testing.assert_array_equal(order, np.arange(len(targets)))
+
+    def test_unknown_predicate(self, graph):
+        assert _find_fwd_edge_idx(graph, 0, 1, "biolink:no_such", {}) is None
 
 
 class TestEnrichEmptyMessage:
